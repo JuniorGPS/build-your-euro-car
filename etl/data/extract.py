@@ -5,14 +5,14 @@ import time
 from datetime import datetime
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-START_URL = "https://www.one2car.com/%E0%B8%A3%E0%B8%96%E0%B8%A1%E0%B8%B7%E0%B8%AD%E0%B8%AA%E0%B8%AD%E0%B8%87-%E0%B8%AA%E0%B8%B3%E0%B8%AB%E0%B8%A3%E0%B8%B1%E0%B8%9A-%E0%B8%82%E0%B8%B2%E0%B8%A2/bmw/3-series/320d?page_size=26"
-OUTPUT_FILE = os.path.join("etl", "data", "raw_320d.json")
+START_URL = "https://www.one2car.com/%E0%B8%A3%E0%B8%96-%E0%B8%AA%E0%B8%B3%E0%B8%AB%E0%B8%A3%E0%B8%B1%E0%B8%9A-%E0%B8%82%E0%B8%B2%E0%B8%A2/mercedes-benz/cls/cls350/w218-%E0%B8%9B%E0%B8%B5-11-16"
+OUTPUT_FILE = os.path.join("etl", "data", "raw_scrape.json")
 PROFILE_DIR = os.path.join("etl", ".browser_profile")
 MAX_PAGES = 10
 
 
-def extract_bmw_320d():
-    print("Opening persistent browser to scrape all pages of BMW 320d...")
+def extract_car():
+    print("Opening persistent browser to scrape all pages...")
     os.makedirs(PROFILE_DIR, exist_ok=True)
 
     raw_listings = []
@@ -92,7 +92,7 @@ def extract_bmw_320d():
     os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
     payload = {
         "source": "one2car",
-        "query": "BMW 320d",
+        "query": "Used car",
         "extracted_at": datetime.now().isoformat(),
         "pages_scraped": pages_completed,
         "total_extracted": len(raw_listings),
@@ -106,4 +106,4 @@ def extract_bmw_320d():
 
 
 if __name__ == "__main__":
-    extract_bmw_320d()
+    extract_car()
