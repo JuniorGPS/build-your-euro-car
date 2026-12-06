@@ -1,7 +1,6 @@
 import os
 from datetime import datetime, timezone
-from pathlib import Path
-
+from pathlib import Path, PurePosixPath
 import boto3
 import psycopg
 from botocore.config import Config
@@ -71,13 +70,33 @@ def upload(s3, data, path):
 # one landing date for the whole run, even if it crosses midnight
 landing_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+def uploaded_log(db, source, lake_path, source_path, size, collected_at):
+    original_filename = PurePosixPath(source_path).name
+    file_format = PurePosixPath(source_path).suffix.lstrip(".").lower()
+    now = datetime.now(timezone.utc)
+
+    with db.cursor() as cur:
+        cur.execute(
+            """
+            insert into ingestion.raw_file_tracking (
+                bucket, object_path, source, original_filename, file_format,
+                size_bytes, collected_at, landed_at, status, status_updated_at
+            )
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                "rawdata", lake_path, source, original_filename, file_format,
+                size, collected_at, now, "landed", now,
+            ),
+        )
+    db.commit()
+
 try:
     for s in SOURCES:
         for f in list_files(s3,s["bucket"]):
-            # <source name>/<landing date>/<source path>
             lake_path = f"{s['name']}/{landing_date}/{f['path']}"
-            print(s["bucket"],':',f["path"],'->','rawdata/'+lake_path)
-            # data = download(s3,s["bucket"],f["path"])
-            # upload(s3,data,lake_path)
+            data = download(s3,s["bucket"],f["path"])
+            upload(s3,data,lake_path)
+            uploaded_log(db, s["name"], lake_path, f["path"], f["size"], f["last_modified"])
 finally:
     db.close()
