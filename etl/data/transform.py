@@ -1,5 +1,6 @@
 """
-Transform every landed dump in the `rawdata` lake bucket into clean, typed datasets.
+Bronze -> silver: transform every landed dump in the Supabase Storage `rawdata` bucket into
+clean, typed datasets in the `cleandata` bucket, ready for load.py to put into the gold schema.
 
     rawdata/
       scrape_team/<landed>/.../*.json   one2car scrape (cards as raw_lines)   -> used-car listings
@@ -14,13 +15,14 @@ Steps:
   4. clean         normalise brands, fuels, provinces, part grades; drop invalid rows
   5. dedupe        same listing seen in several files/landings is kept once
   6. aggregate     price stats per brand/model/chassis/year, and per part/engine/grade
-  7. write         JSON files to an output folder
-  8. (optional)    --update-tracking marks each file 'transformed' or 'failed'
+  7. write         JSON per dataset to cleandata/<dataset>/<YYYY-MM-DD>/<dataset>_<run ts>.json
+  8. (optional)    --update-tracking marks each file 'transformed' (only after step 7 succeeds)
+                   or 'failed'
 
 Run (from the repo root):
-  python etl/data/transform.py                       # reads etl/.env, writes etl/data/clean/
+  python etl/data/transform.py                       # reads etl/.env, writes to cleandata
   python etl/data/transform.py --update-tracking     # also marks files transformed/failed
-  python etl/data/transform.py --env path/.env --out some/dir
+  python etl/data/transform.py --env path/.env
 
 Needs only what ingestion.py already uses: boto3, psycopg, python-dotenv. The .xlsx files
 are read with the standard library (an .xlsx is a zip of XML), so no openpyxl/pandas.
@@ -45,9 +47,9 @@ import psycopg
 from botocore.config import Config
 from dotenv import load_dotenv
 
-LAKE_BUCKET = "rawdata"
+LAKE_BUCKET = "rawdata"     # bronze: files exactly as ingestion landed them (Supabase Storage)
+CLEAN_BUCKET = "cleandata"  # silver: cleaned, typed rows waiting to be loaded into the gold schema
 DEFAULT_ENV = Path(__file__).resolve().parent.parent / ".env"  # etl/.env, same as ingestion.py
-DEFAULT_OUT = Path(__file__).resolve().parent / "clean"         # etl/data/clean/
 
 # ===================================================================== step 1-2: find work + extract
 
@@ -426,11 +428,30 @@ def parts_stats(parts):
 
 # ===================================================================== driver
 
-def run(env_path, output_dir, update_tracking=False):
+def upload_silver(s3, dataset, rows, run_ts):
+    """Write one dataset to cleandata/<dataset>/<YYYY-MM-DD>/<dataset>_<run timestamp>.json
+
+    Dated folders mirror the bronze layout in rawdata. The timestamp in the file name means a
+    second run on the same day adds a new file instead of overwriting the first run's rows.
+    """
+    key = f"{dataset}/{run_ts:%Y-%m-%d}/{dataset}_{run_ts:%Y%m%dT%H%M%SZ}.json"
+    s3.put_object(
+        Bucket=CLEAN_BUCKET,
+        Key=key,
+        Body=json.dumps(rows, ensure_ascii=False, indent=2).encode("utf-8"),
+        ContentType="application/json",
+    )
+    return key
+
+
+def run(env_path, update_tracking=False):
     s3, db = connect(env_path)
+    run_ts = datetime.now(timezone.utc)  # one timestamp for the whole run
     listings, parts = [], []
     rejects = Counter()
     file_report = []
+    parsed_ok = []  # lake paths to mark 'transformed' once silver is safely written
+    written = []
 
     try:
         work = files_to_transform(db)
@@ -462,39 +483,46 @@ def run(env_path, output_dir, update_tracking=False):
             rejects.update(file_rejects)
             n = len(result.get("listings", [])) + len(result.get("parts", []))
             file_report.append((f["path"], "ok", f"{n} rows"))
-            if update_tracking:
-                mark(db, f["path"], "transformed")
+            parsed_ok.append(f["path"])
+
+        listings = dedupe(listings, listing_key, rejects)
+        parts = dedupe(parts, lambda r: (r["part_name"], r["engine_code"], r["part_grade"],
+                                         r["part_price_thb"], r["labour_thb"]), rejects)
+        for r in listings + parts:
+            r["transformed_at"] = run_ts.isoformat()
+
+        outputs = {
+            "used_car_listings": listings,
+            "used_car_price_stats": listing_stats(listings),
+            "parts_prices": parts,
+            "parts_price_stats": parts_stats(parts),
+        }
+        for dataset, rows in outputs.items():
+            if rows:  # an empty run writes nothing rather than empty files
+                written.append((len(rows), upload_silver(s3, dataset, rows, run_ts)))
+
+        # Only now is it safe to call these raw files done: if an upload above had
+        # failed, they stay 'landed' and the next run picks them up again.
+        if update_tracking:
+            for path in parsed_ok:
+                mark(db, path, "transformed")
     finally:
         db.close()
-
-    listings = dedupe(listings, listing_key, rejects)
-    parts = dedupe(parts, lambda r: (r["part_name"], r["engine_code"], r["part_grade"],
-                                     r["part_price_thb"], r["labour_thb"]), rejects)
-
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    outputs = {
-        "used_car_listings.json": listings,
-        "used_car_price_stats.json": listing_stats(listings),
-        "parts_prices.json": parts,
-        "parts_price_stats.json": parts_stats(parts),
-    }
-    for name, rows in outputs.items():
-        (out / name).write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print("\nPer file:")
     for path, status, note in file_report:
         print(f"  [{status:7}] {path}  ({note})")
     print(f"\nRejected rows: {dict(rejects) or 'none'}")
-    for name, rows in outputs.items():
-        print(f"Wrote {len(rows):4} rows -> {out / name}")
+    for n, key in written:
+        print(f"Wrote {n:4} rows -> s3://{CLEAN_BUCKET}/{key}")
+    if not written:
+        print("Nothing to write.")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", dest="env_path", default=str(DEFAULT_ENV), help="path to the .env (default: etl/.env)")
-    ap.add_argument("--out", dest="output_dir", default=str(DEFAULT_OUT), help="output folder (default: etl/data/clean)")
     ap.add_argument("--update-tracking", action="store_true",
                     help="set raw_file_tracking.status to transformed/failed (off by default)")
     a = ap.parse_args()
-    run(a.env_path, a.output_dir, a.update_tracking)
+    run(a.env_path, a.update_tracking)
