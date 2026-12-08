@@ -22,12 +22,16 @@ export async function GET() {
 
     const variants = (data ?? []) as unknown as Variant[];
 
-    // Brand → series → chassis generation → variant year → badge
+    // Brand → series → chassis generation → variant year → badge.
+    // Chassis that share a start year (E92/E93, F10/F11…) are kept together by
+    // code + id, so each generation's variants stay contiguous.
     variants.sort(
       (a, b) =>
         a.chassis.series.brand.name.localeCompare(b.chassis.series.brand.name) ||
         a.chassis.series.name.localeCompare(b.chassis.series.name, undefined, { numeric: true }) ||
         a.chassis.year_start - b.chassis.year_start ||
+        a.chassis.chassis_code.localeCompare(b.chassis.chassis_code, undefined, { numeric: true }) ||
+        a.chassis.id - b.chassis.id ||
         a.year_start - b.year_start ||
         a.badge.localeCompare(b.badge, undefined, { numeric: true })
     );

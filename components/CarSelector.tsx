@@ -30,16 +30,15 @@ export default function CarSelector({
   activeVariant,
   onSelectVariant,
 }: Props) {
-  // Group by chassis generation, keeping API order
-  const generations = variants.reduce<{ chassis: Variant['chassis']; items: Variant[] }[]>(
-    (groups, v) => {
-      const last = groups[groups.length - 1];
-      if (last && last.chassis.id === v.chassis.id) last.items.push(v);
-      else groups.push({ chassis: v.chassis, items: [v] });
-      return groups;
-    },
-    []
-  );
+  // One group per chassis generation (in order of first appearance), so a
+  // chassis never renders twice even if its variants arrive interleaved.
+  const byChassis = new Map<number, { chassis: Variant['chassis']; items: Variant[] }>();
+  for (const v of variants) {
+    const group = byChassis.get(v.chassis.id);
+    if (group) group.items.push(v);
+    else byChassis.set(v.chassis.id, { chassis: v.chassis, items: [v] });
+  }
+  const generations = [...byChassis.values()];
 
   return (
     <Step id="model" index="01" title="เลือกรุ่นรถ" subtitle="ซีรีส์ เจเนอเรชัน และรุ่นย่อยเครื่องยนต์">
