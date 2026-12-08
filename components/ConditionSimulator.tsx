@@ -1,6 +1,5 @@
 'use client';
 
-import { RotateCcw } from 'lucide-react';
 import type { Variant } from '@/types/euro-car';
 import Step from '@/components/ui/Step';
 
@@ -10,8 +9,6 @@ interface Props {
   onMileageChange: (mileage: number) => void;
   targetYear: number;
   onYearChange: (year: number) => void;
-  customCarPrice: number;
-  onPriceChange: (price: number) => void;
   currentYear: number;
   defaultMileage: number;
 }
@@ -26,13 +23,11 @@ export default function ConditionSimulator({
   onMileageChange,
   targetYear,
   onYearChange,
-  customCarPrice,
-  onPriceChange,
   currentYear,
   defaultMileage,
 }: Props) {
   const lastYear = Math.min(activeVariant.year_end ?? currentYear, currentYear);
-  const referencePrice = activeVariant.used_car_price_thb;
+  const usedPrice = activeVariant.used_car_price_thb;
   const yearOptions = Array.from(
     { length: Math.max(1, lastYear - activeVariant.year_start + 1) },
     (_, i) => activeVariant.year_start + i
@@ -47,7 +42,7 @@ export default function ConditionSimulator({
   const fill = ((targetMileage - MIN_KM) / (MAX_KM - MIN_KM)) * 100;
 
   return (
-    <Step id="condition" index="02" title="สภาพรถคันที่เล็งไว้" subtitle="เลขไมล์ ปีจดทะเบียน และราคาที่ต่อรองได้">
+    <Step id="condition" index="02" title="สภาพรถคันที่เล็งไว้" subtitle="เลขไมล์ ปีจดทะเบียน และราคามือสองในตลาด">
       {/* Mileage */}
       <div>
         <div className="flex items-end justify-between">
@@ -124,38 +119,17 @@ export default function ConditionSimulator({
 
       {/* Price */}
       <div className="mt-8">
-        <label htmlFor="price" className="eyebrow">
-          ราคาที่ตั้งขาย / ต่อรองได้
-        </label>
-        <div className="mt-3 flex items-center gap-2 rounded-2xl border border-white/10 bg-black/25 px-4 py-3 transition-colors focus-within:border-[var(--accent)]">
-          <span className="text-xl font-light text-[var(--muted)]">฿</span>
-          <input
-            id="price"
-            type="number"
-            inputMode="numeric"
-            step={10000}
-            min={0}
-            value={customCarPrice || ''}
-            placeholder="0"
-            onChange={(e) => onPriceChange(Math.max(0, Number(e.target.value)))}
-            className="min-w-0 flex-1 bg-transparent text-2xl font-light tabular-nums text-white outline-none placeholder:text-white/20 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
-          />
-          {referencePrice !== null && customCarPrice !== referencePrice && (
-            <button
-              type="button"
-              onClick={() => onPriceChange(referencePrice)}
-              title="รีเซ็ตเป็นราคากลางรถมือสอง"
-              className="rounded-full p-2 text-white/50 transition hover:bg-white/10 hover:text-white"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </button>
+        <div className="eyebrow">ราคามือสองในตลาด</div>
+        <div className="mt-3 flex items-baseline gap-2 rounded-2xl border border-white/10 bg-black/25 px-4 py-3">
+          {usedPrice !== null ? (
+            <>
+              <span className="text-xl font-light text-[var(--muted)]">฿</span>
+              <span className="text-2xl font-light tabular-nums text-white">{formatNum(usedPrice)}</span>
+            </>
+          ) : (
+            <span className="text-sm text-[var(--muted)]">ยังไม่มีข้อมูลราคามือสองของรุ่นนี้</span>
           )}
         </div>
-        <p className="mt-2 text-xs text-[var(--faint)]">
-          {referencePrice !== null
-            ? `ราคากลางรถมือสองในตลาด ฿${formatNum(referencePrice)}`
-            : 'ยังไม่มีข้อมูลราคาตลาด กรอกราคาที่ผู้ขายตั้งไว้ได้เลย'}
-        </p>
       </div>
     </Step>
   );

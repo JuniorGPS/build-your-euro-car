@@ -50,6 +50,7 @@ from dotenv import load_dotenv
 LAKE_BUCKET = "rawdata"     # bronze: files exactly as ingestion landed them (Supabase Storage)
 CLEAN_BUCKET = "cleandata"  # silver: cleaned, typed rows waiting to be loaded into the gold schema
 DEFAULT_ENV = Path(__file__).resolve().parent.parent / ".env"  # etl/.env, same as ingestion.py
+THIS_YEAR = datetime.now().year
 
 # ===================================================================== step 1-2: find work + extract
 
@@ -149,27 +150,118 @@ def to_int(value):
 
 
 # ---------- 3a. one2car scrape JSON ----------
+#
+# extract.py scrapes every model of each brand in BRANDS (one2car's /<brand> pages) and stores
+# each card as raw_lines plus the brand slug it was found under. The card's title line is
+#
+#   <year> <brand> <model words> [<litres>] [<chassis>] [(ปี <yy>-<yy>)] <trim>
+#
+#   2025 BMW 320d 2.0 G20 (ปี 19-26) M Sport Sedan
+#   2005 Mercedes-Benz E200 Kompressor 1.8 W211 (ปี 03-09) Ele...      multi-word model
+#   2023 Mercedes-Benz Maybach S580 3.0 W223 (ปี 21-28) e Prem...     prefix word
+#   2023 BMW i4 G26 (ปี 22-29) eDrive35 M Sport Hatchback - 0....     EV: no litres
+#   2020 Audi TT 2.0 (ปี 14-25) 45 TFSI Quattro S line Coupe -...     Audi: no chassis code
+#   2026 Mercedes-Benz G450 3.0 W463 d SUV - AWD                       no generation years
+#
+# Long titles are cut with "..." by the site, so trim words at the end can be missing.
 
 SCRAPE_BLACKLIST = ["ขายดาวน์", "เปลี่ยนสัญญา", "รถย้าย", "ชนหนัก", "ซาก"]
 MIN_PRICE = 150_000  # anything lower on a card is a down payment / installment
 
-# "2025 BMW 320d 2.0 G20 (ปี 19-26) M Sport Sedan"
-# "2012 Mercedes-Benz CLS350 3.0 W218 (ปี 11-16) CDI BlueEFFI..."
-TITLE_RE = re.compile(
-    r"^(?P<year>(19|20)\d{2})\s+"
-    r"(?P<brand>Mercedes-Benz|Land Rover|\S+)\s+"
-    r"(?P<model>\S+)\s+"
-    r"(?P<litres>\d\.\d)\s+"
-    r"(?P<chassis>[A-Z]\d{2,3}[A-Z]?)\b"
-    r"(?:\s*\(ปี\s*\d{2}\s*-\s*\d{2}\))?"
-    r"(?P<trim>.*)$"
-)
+BRAND_SLUGS = {"mercedes-benz": "Mercedes-Benz", "bmw": "BMW", "audi": "Audi", "porsche": "Porsche",
+               "volvo": "Volvo", "volkswagen": "Volkswagen", "mini": "Mini", "land-rover": "Land Rover"}
+
+TITLE_HEAD_RE = re.compile(r"^(?P<year>(19|20)\d{2})\s+(?P<brand>Mercedes-Benz|Land Rover|\S+)\s+(?P<rest>.+)$")
+GENERATION_RE = re.compile(r"\(ปี\s*(?P<from>\d{2})\s*-\s*(?P<to>\d{2})\)")
+LITRES_RE = re.compile(r"^\d\.\d$")
+CHASSIS_RE = re.compile(r"^[A-Z]{1,2}\d{2,3}[A-Z]?$")   # G20, W213, U11, R171, F02 ...
 KM_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)\s*K\s*กม\.?$", re.IGNORECASE)
 KM_EXACT_RE = re.compile(r"^([\d,]+)\s*กม\.?$")
 PRICE_RE = re.compile(r"^([\d,]+)\s*บาท$")
 LISTING_ID_RE = re.compile(r"/(\d+)/?$")
-DIESEL_RE = re.compile(r"\b(CDI|BlueTEC|TDI)\b|^\d{3}d\b", re.IGNORECASE)
-PETROL_RE = re.compile(r"\b(CGI|TFSI|TSI)\b|^\d{3}i\b", re.IGNORECASE)
+
+BODY_TYPES = [  # first match in the trim wins
+    ("Convertible", "convertible"), ("Cabriolet", "convertible"), ("Roadster", "convertible"),
+    ("Coupe", "coupe"), ("Gran Coupe", "sedan"), ("Sedan", "sedan"), ("Limousine", "sedan"),
+    ("SUV", "suv"), ("Hatchback", "hatchback"), ("Sportback", "hatchback"), ("Touring", "wagon"),
+    ("Estate", "wagon"), ("Wagon", "wagon"), ("Avant", "wagon"), ("Van", "van"), ("MPV", "van"),
+    ("Pickup", "pickup"),
+]
+
+
+def two_digit_year(yy):
+    """'95' -> 1995, '03' -> 2003, '31' -> 2031 (generation end years can be in the future)."""
+    yy = int(yy)
+    return 1900 + yy if yy > (THIS_YEAR % 100) + 10 else 2000 + yy
+
+
+def split_title(rest):
+    """Split the part after '<year> <brand>' into model, litres, chassis, generation and trim."""
+    gen = GENERATION_RE.search(rest)
+    if gen:
+        head, trim = rest[:gen.start()].split(), rest[gen.end():]
+    else:
+        # No "(ปี ..)": the head ends at the last litres/chassis token, the rest is trim
+        tokens = rest.split()
+        cut = max((i for i, t in enumerate(tokens) if i > 0 and (LITRES_RE.match(t) or CHASSIS_RE.match(t))),
+                  default=0)
+        head, trim = tokens[:cut + 1], " ".join(tokens[cut + 1:])
+
+    litres_at = next((i for i, t in enumerate(head) if LITRES_RE.match(t)), None)
+    chassis_at = max((i for i, t in enumerate(head) if i > 0 and CHASSIS_RE.match(t)), default=None)
+    model_end = min(i for i in (litres_at, chassis_at, len(head)) if i is not None)
+    return {
+        "model": " ".join(head[:model_end]) or (head[0] if head else None),
+        "engine_litres": float(head[litres_at]) if litres_at is not None else None,
+        "chassis_code": head[chassis_at].upper() if chassis_at is not None else None,
+        "generation_start": two_digit_year(gen["from"]) if gen else None,
+        "generation_end": two_digit_year(gen["to"]) if gen else None,
+        "trim": trim.replace("...", "").strip(" -") or None,
+    }
+
+
+# Fuel is never on the card as its own field, so it is read from the badge and trim naming.
+# Checked in order; the first rule that matches decides.
+# Case matters: BMW's 330e is a plug-in but Mercedes' classic 190E/300E is not, so only the
+# keyword parts are case-insensitive (?i:...).
+FUEL_RULES = [
+    ("phev",   r"^[iI]8\b"),                                                    # i8 is a plug-in, not an EV
+    ("ev",     r"^(EQ[A-Z]|i\d|iX|e-tron)"),                                    # EQS450, i4, iX3, e-tron
+    ("phev",   r"^\d{3}L?e\b|\b[sx]Drive\d{2}e\b|(?i:\bTFSI ?e\b|plug-in)"),    # 330e, 745Le, xDrive45e
+    ("hybrid", r"(?i:activehybrid|\bhybrid\b)"),                                # ActiveHybrid 7, S300 BlueTEC Hybrid
+    ("diesel", r"^\d{3}L?d\b|\b[sx]Drive\d{2}d\b|\bM\d{2}d\b|(?i:\b(CDI|BlueTEC|TDI|CRDi)\b)|^\d{3}(TD|CD|D)\b"),
+    ("diesel", r"(?i:^(vito|sprinter)\b)"),                                     # Thai-market vans are diesel
+    ("petrol", r"^\d{3}L?i|^\d{3}iL|\b[sx]Drive\d{2}i\b|(?i:\b(CGI|TFSI|TSI|FSI|Kompressor)\b)"),
+    ("petrol", r"^(AMG )?[A-Z]{1,3}\d{2}\b|^(M\d|XM|Z\d)|^X\d M( Competition)?( SUV|$| -)"),  # AMG 43/63, M cars
+    ("petrol", r"^(GT\b|RS|S\d\b|TTS?\b|R8\b)"),                                # AMG GT, Audi RS/S/TT/R8
+    ("petrol", r"^\d{3}(S|SE|SEL|SEC|SL|CE|TE|E)\b"),                           # classic Mercedes: 190E, 500SEL
+]
+FUEL_RULES = [(fuel, re.compile(rx)) for fuel, rx in FUEL_RULES]
+
+
+def guess_fuel(brand, model, trim):
+    # Mercedes writes the fuel as its own word right after the badge: "C220 d", "E300 e", "E300 de"
+    first_trim_word = (trim or "").split(" ")[0]
+    if first_trim_word in ("e", "de"):
+        return "phev"
+    if first_trim_word == "d":
+        return "diesel"
+    text = f"{model} {trim or ''}".strip()
+    for fuel, rx in FUEL_RULES:
+        if rx.search(text):
+            return fuel
+    # Mercedes always marks diesels (d / CDI / BlueTEC) and plug-ins (e), so a plain
+    # numbered Mercedes badge (C200, E300, GLC250) is petrol.
+    if brand == "Mercedes-Benz" and re.match(r"^(Maybach )?[A-Z]{1,3}\d{3}\b", model):
+        return "petrol"
+    return None  # don't invent it; load.py reports these
+
+
+def guess_body_type(trim):
+    for word, body in BODY_TYPES:
+        if re.search(rf"\b{word}\b", trim or "", re.IGNORECASE):
+            return body
+    return None
 
 
 def parse_scrape_json(data, path):
@@ -184,10 +276,13 @@ def parse_scrape_json(data, path):
             rejects["blacklisted"] += 1
             continue
 
-        title = next((m for l in lines if (m := TITLE_RE.match(l))), None)
-        if not title or not norm_brand(title["brand"]):
+        head = next((m for l in lines if (m := TITLE_HEAD_RE.match(l))
+                     and (norm_brand(m["brand"]) or m["brand"].lower() == card.get("brand"))), None)
+        brand = (norm_brand(head["brand"]) if head else None) or BRAND_SLUGS.get(card.get("brand"))
+        if not head or not brand:
             rejects["no_title_or_not_euro"] += 1
             continue
+        title = split_title(head["rest"])
 
         km_low = km_high = None
         for l in lines:
@@ -207,11 +302,6 @@ def parse_scrape_json(data, path):
                 province = lines[i + 1]
                 break
 
-        trim = title["trim"].replace("...", "").strip()
-        model = title["model"]
-        fuel = "diesel" if DIESEL_RE.search(trim) or DIESEL_RE.search(model) else \
-               "petrol" if PETROL_RE.search(trim) or PETROL_RE.search(model) else None
-
         url = (card.get("url") or "").split("?")[0]
         id_match = LISTING_ID_RE.search(url)
 
@@ -219,14 +309,17 @@ def parse_scrape_json(data, path):
             "source": "one2car",
             "source_listing_id": id_match[1] if id_match else None,
             "listing_date": (scraped_at or "")[:10] or None,
-            "brand": norm_brand(title["brand"]),
-            "model": model,
-            "trim": trim or None,
-            "chassis_code": title["chassis"].upper(),
-            "engine_code": None,  # one2car titles don't carry it
-            "engine_litres": float(title["litres"]),
-            "fuel": fuel,
-            "year": int(title["year"]),
+            "brand": brand,
+            "model": title["model"],
+            "trim": title["trim"],
+            "chassis_code": title["chassis_code"],      # None for most Audi titles
+            "generation_start": title["generation_start"],
+            "generation_end": title["generation_end"],
+            "body_type": guess_body_type(title["trim"]),
+            "engine_code": None,                        # one2car titles don't carry it
+            "engine_litres": title["engine_litres"],    # None for EVs
+            "fuel": guess_fuel(brand, title["model"], title["trim"]),
+            "year": int(head["year"]),
             "mileage_km_low": km_low,
             "mileage_km_high": km_high,
             "price_thb": prices[-1] if prices else None,
@@ -299,6 +392,9 @@ def parse_sales_xlsx(data, path):
             "model": (r.get("model") or "").strip() or None,
             "trim": None,
             "chassis_code": (r.get("chassis") or "").strip().upper() or None,
+            "generation_start": None,
+            "generation_end": None,
+            "body_type": None,
             "engine_code": eng["code"].upper() if eng else None,
             "engine_litres": float(eng["litres"]) if eng else None,
             "fuel": FUELS.get(eng["fuel"].lower()) if eng else None,
@@ -357,13 +453,13 @@ def pick_parser(path):
 
 # ===================================================================== step 4-5: clean + dedupe
 
-THIS_YEAR = datetime.now().year
-
 
 def valid_listing(r):
-    if not all([r["brand"], r["model"], r["chassis_code"], r["year"], r["price_thb"]]):
+    # A chassis code or the generation years are needed to place the car (Audi titles have no code)
+    if not all([r["brand"], r["model"], r["year"], r["price_thb"]]) or \
+            not (r["chassis_code"] or r["generation_start"]):
         return "incomplete"
-    if not (1990 <= r["year"] <= THIS_YEAR + 1):
+    if not (1950 <= r["year"] <= THIS_YEAR + 1):  # one2car has classics (190E, 280CE...)
         return "bad_year"
     if not (MIN_PRICE <= r["price_thb"] <= 30_000_000):
         return "bad_price"
@@ -400,7 +496,8 @@ def listing_stats(listings):
     for r in listings:
         groups.setdefault((r["brand"], r["model"], r["chassis_code"], r["year"]), []).append(r)
     out = []
-    for (brand, model, chassis, year), cars in sorted(groups.items()):
+    # key=str: chassis_code can be None (Audi), and None can't be compared with str
+    for (brand, model, chassis, year), cars in sorted(groups.items(), key=lambda kv: str(kv[0])):
         prices = [c["price_thb"] for c in cars]
         kms = [(c["mileage_km_low"] + c["mileage_km_high"]) / 2 for c in cars if c["mileage_km_low"] is not None]
         out.append({

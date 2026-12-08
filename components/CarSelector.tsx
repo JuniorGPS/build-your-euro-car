@@ -106,14 +106,14 @@ export default function CarSelector({
                         </span>
                       </span>
 
-                      <span className="shrink-0 text-right">
-                        <span className="block text-lg font-light text-white">
-                          {variant.factory_hp ?? '—'}
+                      {variant.factory_hp !== null && (
+                        <span className="shrink-0 text-right">
+                          <span className="block text-lg font-light text-white">{variant.factory_hp}</span>
+                          <span className="block text-[10px] uppercase tracking-widest text-[var(--faint)]">
+                            hp
+                          </span>
                         </span>
-                        <span className="block text-[10px] uppercase tracking-widest text-[var(--faint)]">
-                          hp
-                        </span>
-                      </span>
+                      )}
                     </button>
                   </li>
                 );

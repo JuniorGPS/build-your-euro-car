@@ -33,12 +33,13 @@ export default function CarStage({ variant, paint, onPaintChange }: Props) {
   const spec = specFor(variant);
   const chassis = variant.chassis;
 
+  // Only columns that have a value for this row
   const specs = [
-    { label: 'กำลังสูงสุด', value: variant.factory_hp ?? '—', unit: variant.factory_hp ? 'hp' : '' },
+    { label: 'กำลังสูงสุด', value: variant.factory_hp, unit: 'hp' },
     { label: 'เครื่องยนต์', value: variant.engine.engine_code, unit: '' },
-    { label: 'จำนวนสูบ', value: variant.engine.cylinders ?? '—', unit: variant.engine.cylinders ? 'สูบ' : '' },
-    { label: 'เชื้อเพลิง', value: FUEL_TH[variant.engine.fuel] ?? variant.engine.fuel, unit: '' },
-  ];
+    { label: 'จำนวนสูบ', value: variant.engine.cylinders, unit: 'สูบ' },
+    { label: 'เชื้อเพลิง', value: variant.engine.fuel ? (FUEL_TH[variant.engine.fuel] ?? variant.engine.fuel) : null, unit: '' },
+  ].filter((s) => s.value !== null && s.value !== undefined && s.value !== '');
 
   return (
     <div className="relative h-full w-full overflow-hidden">
@@ -134,7 +135,7 @@ export default function CarStage({ variant, paint, onPaintChange }: Props) {
         </div>
 
         <div className="flex items-end justify-between gap-4">
-          <Glass className="grid flex-1 grid-cols-2 divide-white/10 rounded-3xl sm:grid-cols-4 sm:divide-x">
+          <Glass className="grid flex-1 grid-cols-2 divide-white/10 rounded-3xl sm:auto-cols-fr sm:grid-flow-col sm:grid-cols-none sm:divide-x">
             {specs.map((s) => (
               <div key={s.label} className="px-5 py-4">
                 <div className="eyebrow">{s.label}</div>

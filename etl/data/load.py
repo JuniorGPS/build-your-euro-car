@@ -9,9 +9,13 @@ Steps:
                  (or the one given with --key)
   2. read        download it and json.loads the rows
   3. map         each listing -> (brand, series, chassis, engine, badge, year)
-                 - series name derived from the model  ("320d" -> "3 Series", "CLS350" -> "CLS-Class")
-                 - engine code from the row, else from ENGINE_RULES (one2car titles don't carry it)
-                 - fuel/cylinders from ENGINE_INFO, mapped onto the fuel_type enum
+                 - series name derived from the model  ("320d" -> "3 Series", "CLS350" -> "CLS-Class",
+                   "Maybach S580" -> "S-Class", "iX3" -> "iX3", "TT" -> "TT")
+                 - chassis: the code from the title (G20, W213); Audi titles have none, so the
+                   one2car generation years are used as the code instead ("2014-2025")
+                 - engine code from the row, else from ENGINE_RULES, else a generic engine per
+                   brand + size + fuel ("BMW 2.0L diesel"): one2car titles never carry engine codes
+                 - fuel mapped onto the fuel_type enum; rows with no known fuel are skipped
                  - rows marked as placeholder data are skipped unless --include-placeholders
   4. group       one variant per (chassis, badge, engine); its years = min/max model year seen,
                  its used price = median asking price of those listings
@@ -25,6 +29,7 @@ have no gold table yet, so they aren't loaded.
 
 Run (from the repo root):
   python etl/data/load.py --dry-run          # does everything, then rolls back
+  python etl/data/load.py --dry-run --verbose  # ...and prints every variant
   python etl/data/load.py                    # commits
   python etl/data/load.py --key used_car_listings/2026-12-08/used_car_listings_20261208T150218Z.json
 """
@@ -35,6 +40,7 @@ import os
 import re
 import statistics
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 import boto3
@@ -47,6 +53,7 @@ CLEAN_BUCKET = "cleandata"
 USED_PRICE_COLUMN = "used_car_price_thb"
 LISTINGS_PREFIX = "used_car_listings/"
 DEFAULT_ENV = Path(__file__).resolve().parent.parent / ".env"  # etl/.env, same as ingestion.py
+THIS_YEAR = datetime.now().year
 
 # ============================================================== reference knowledge
 
@@ -75,29 +82,62 @@ ENGINE_RULES = [
 ]
 
 # Production years for a new chassis row: (start, end); end None = still built.
-# Chassis not listed here fall back to the min/max model year seen in the data.
+# Chassis not listed here use the generation years one2car prints in the title "(ปี 19-26)",
+# and failing that the min/max model year seen in the data.
 CHASSIS_YEARS = {
     "E90": (2008, 2012), "F30": (2012, 2019), "F34": (2013, 2020), "G20": (2019, None),
     "W218": (2011, 2016),
 }
 
-SILVER_FUEL_TO_ENUM = {"diesel": "diesel", "petrol": "petrol", "phev": "phev", "electric": "ev", "ev": "ev"}
+# fuel_type has no plain "hybrid": a non-plug-in hybrid (ActiveHybrid 7, S300 BlueTEC Hybrid)
+# fills up at the pump like any petrol car, so it's filed as petrol.
+SILVER_FUEL_TO_ENUM = {"diesel": "diesel", "petrol": "petrol", "phev": "phev", "electric": "ev", "ev": "ev",
+                       "hybrid": "petrol"}
 
 
 def series_name(brand, model):
     """Map a model badge to its series/line, e.g. BMW 320d -> 3 Series, Merc E300 -> E-Class."""
-    first = model.split()[0]
+    words = model.split()
     if brand == "BMW":
-        if m := re.match(r"^(\d)\d\d", first):          # 320d, 520d, 330e
+        if words[0] == "ActiveHybrid" and len(words) > 1:  # ActiveHybrid 7 L -> 7 Series
+            return f"{words[1]} Series"
+        if m := re.match(r"^M?(\d)\d\d", words[0]):      # 320d, 730Ld, 330e, M340i
             return f"{m[1]} Series"
-        if m := re.match(r"^M(\d)", first):              # M340i, M3
+        if m := re.match(r"^M(\d)$", words[0]):            # M3, M5
             return f"{m[1]} Series"
-        return first.upper()                             # X5, Z4, i4
+        if re.match(r"^[iI]", words[0]):                   # i4, iX3, I8 -> i4, iX3, i8
+            return "i" + words[0][1:]
+        return words[0].upper()                            # X1, X5, Z4, XM
     if brand == "Mercedes-Benz":
-        if m := re.match(r"^([A-Z]+)\s?\d", first):     # CLS350, E300, GLC 300
+        if words[0] in ("Maybach", "AMG") and len(words) > 1:
+            words = words[1:]                              # Maybach S580 -> S-Class, AMG GT -> GT
+        first = words[0]
+        if first == "GT":
+            return "AMG GT"
+        if m := re.match(r"^(EQ[A-Z])", first):            # EQS450 -> EQS
+            return m[1]
+        if m := re.match(r"^([A-Z]+)\s?\d", first):       # CLS350, E300, GLC43, CLA250+
             return f"{m[1]}-Class"
-        return first
-    return first                                         # Audi A4, Volvo S60, Porsche 911
+        if re.match(r"^\d", first):                        # classics: 190E, 280CE, 500SEL
+            return first
+        return first.title()                               # Vito, SPRINTER -> Sprinter
+    if brand == "Audi":
+        if words[0] == "RS" and len(words) > 1:            # RS Q3 -> Q3
+            return words[1]
+        if m := re.match(r"^R?S(\d)$", words[0]):          # RS5/S5 -> A5
+            return f"A{m[1]}"
+        if words[0] == "TTS":
+            return "TT"
+    return words[0]                                        # Audi A4/Q5/TT, Volvo S60, Porsche 911
+
+
+def generic_engine_code(row, fuel):
+    """Stand-in engine for listings with no real engine code: one per brand + size + fuel."""
+    if fuel == "ev":
+        return f"{row['brand']} EV"
+    if row.get("engine_litres"):
+        return f"{row['brand']} {row['engine_litres']:.1f}L {fuel}"
+    return f"{row['brand']} {fuel}"
 
 
 def resolve_engine(row):
@@ -113,12 +153,22 @@ def resolve_engine(row):
                 continue
             code = rule_code
             break
-    if not code:
-        return None
-    fuel, cylinders = ENGINE_INFO.get(code, (SILVER_FUEL_TO_ENUM.get(row.get("fuel")), None))
+    if code:
+        fuel, cylinders = ENGINE_INFO.get(code, (SILVER_FUEL_TO_ENUM.get(row.get("fuel")), None))
+    else:
+        fuel, cylinders = SILVER_FUEL_TO_ENUM.get(row.get("fuel")), None
     if fuel is None:
         return None  # engines.fuel is NOT NULL
-    return code, fuel, cylinders
+    return code or generic_engine_code(row, fuel), fuel, cylinders
+
+
+def chassis_key(row):
+    """The chassis code, or the generation years when the title has none (Audi)."""
+    if row.get("chassis_code"):
+        return row["chassis_code"]
+    if row.get("generation_start"):
+        return f"{row['generation_start']}-{row['generation_end']}"
+    return None
 
 
 # ============================================================== step 1-2: pick + read silver
@@ -153,27 +203,62 @@ def read_json(s3, key):
 
 # ============================================================== step 3-4: map + group
 
-def build_variants(rows, include_placeholders, skipped):
-    """Collapse listings into one entry per (brand, series, chassis, badge, engine)."""
-    variants = {}
+def build_variants(rows, include_placeholders, skipped, unknown_fuel):
+    """Collapse listings into one entry per (brand, series, chassis, badge, engine).
+
+    Also returns what each chassis needs on first insert: generation years and body types seen.
+    """
+    variants, chassis_info = {}, {}
+
+    # one2car prints slightly different end years for the same generation ("(ปี 16-24)" vs
+    # "(ปี 16-25)" on an Audi A5), so give every generation of a model its latest end year
+    gen_end = {}
+    for r in rows:
+        if r.get("generation_start") and not r.get("chassis_code"):
+            k = (r["brand"], series_name(r["brand"], r["model"]), r["generation_start"])
+            gen_end[k] = max(gen_end.get(k, 0), r["generation_end"])
+    for r in rows:
+        if r.get("generation_start") and not r.get("chassis_code"):
+            r["generation_end"] = gen_end[(r["brand"], series_name(r["brand"], r["model"]), r["generation_start"])]
+
     for r in rows:
         if r.get("is_placeholder") and not include_placeholders:
             skipped["placeholder"] += 1
             continue
-        if not all(r.get(k) for k in ("brand", "model", "chassis_code", "year")):
+        chassis = chassis_key(r)
+        if not (all(r.get(k) for k in ("brand", "model", "year")) and chassis):
             skipped["incomplete"] += 1
             continue
         engine = resolve_engine(r)
         if engine is None:
-            skipped[f"unknown_engine:{r['brand']} {r['model']} {r['chassis_code']}"] += 1
+            skipped["unknown_fuel"] += 1
+            unknown_fuel[f"{r['brand']} {r['model']} {chassis}"] += 1
             continue
 
-        key = (r["brand"], series_name(r["brand"], r["model"]), r["chassis_code"], r["model"], engine)
-        v = variants.setdefault(key, {"years": [], "prices": []})
+        series = series_name(r["brand"], r["model"])
+        v = variants.setdefault((r["brand"], series, chassis, r["model"], engine), {"years": [], "prices": []})
         v["years"].append(r["year"])
         if r.get("price_thb"):
             v["prices"].append(r["price_thb"])
-    return variants
+
+        c = chassis_info.setdefault((r["brand"], series, chassis),
+                                    {"years": [], "generations": Counter(), "body_types": Counter()})
+        c["years"].append(r["year"])
+        if r.get("generation_start"):
+            c["generations"][(r["generation_start"], r["generation_end"])] += 1
+        if r.get("body_type"):
+            c["body_types"][r["body_type"]] += 1
+    return variants, chassis_info
+
+
+def chassis_years(chassis, info):
+    """(year_start, year_end) for a new chassis row; year_end None = still on sale."""
+    if chassis in CHASSIS_YEARS:
+        return CHASSIS_YEARS[chassis]
+    if info["generations"]:
+        start, end = info["generations"].most_common(1)[0][0]
+        return start, (None if end >= THIS_YEAR else end)
+    return min(info["years"]), max(info["years"])
 
 
 # ============================================================== step 5: SQL
@@ -199,9 +284,9 @@ returning id
 
 SQL_CHASSIS = """
 insert into public.chassis (series_id, chassis_code, body_type, year_start, year_end)
-values (%(series_id)s, %(chassis_code)s, null, %(year_start)s, %(year_end)s)
+values (%(series_id)s, %(chassis_code)s, %(body_type)s, %(year_start)s, %(year_end)s)
 on conflict (series_id, chassis_code) do update
-   set chassis_code = chassis.chassis_code
+   set body_type = coalesce(chassis.body_type, excluded.body_type)
 returning id
 """
 
@@ -229,17 +314,12 @@ returning id, (xmax = 0) as inserted
 """
 
 
-def upsert_all(db, variants):
+def upsert_all(db, variants, chassis_info, verbose=False):
     ids = {"brand": {}, "series": {}, "chassis": {}, "engine": {}}
     counts = Counter()
 
     def one(sql, params):
         return db.execute(sql, params).fetchone()[0]
-
-    # Chassis years for chassis not in CHASSIS_YEARS: span of every model year seen on it
-    seen_years = {}
-    for (brand, series, chassis, _badge, _engine), v in variants.items():
-        seen_years.setdefault((brand, series, chassis), []).extend(v["years"])
 
     for (brand, series, chassis, badge, (engine_code, fuel, cylinders)), v in sorted(variants.items(), key=str):
         if brand not in ids["brand"]:
@@ -250,11 +330,13 @@ def upsert_all(db, variants):
             ids["series"][(brand, series)] = one(SQL_SERIES, {"brand_id": brand_id, "name": series})
         series_id = ids["series"][(brand, series)]
 
+        info = chassis_info[(brand, series, chassis)]
+        c_start, c_end = chassis_years(chassis, info)
         if (brand, series, chassis) not in ids["chassis"]:
-            seen = seen_years[(brand, series, chassis)]
-            c_start, c_end = CHASSIS_YEARS.get(chassis, (min(seen), max(seen)))
+            body = info["body_types"].most_common(1)[0][0] if info["body_types"] else None
             ids["chassis"][(brand, series, chassis)] = one(SQL_CHASSIS, {
-                "series_id": series_id, "chassis_code": chassis, "year_start": c_start, "year_end": c_end,
+                "series_id": series_id, "chassis_code": chassis, "body_type": body,
+                "year_start": c_start, "year_end": c_end,
             })
         chassis_id = ids["chassis"][(brand, series, chassis)]
 
@@ -264,19 +346,19 @@ def upsert_all(db, variants):
             })
         engine_id = ids["engine"][engine_code]
 
-        chassis_end = CHASSIS_YEARS.get(chassis, (None, max(v["years"])))[1]
         # Median, not mean: one silly asking price can't drag it around
         used_price = int(statistics.median(v["prices"])) if v["prices"] else None
         _, inserted = db.execute(SQL_VARIANT, {
             "chassis_id": chassis_id, "engine_id": engine_id, "badge": badge,
             "year_start": min(v["years"]),
-            "year_end": None if chassis_end is None else max(v["years"]),  # chassis still built -> open-ended
+            "year_end": None if c_end is None else max(v["years"]),  # chassis still on sale -> open-ended
             "used_price": used_price,
         }).fetchone()
         counts["variants_inserted" if inserted else "variants_updated"] += 1
-        price_txt = f"median used {used_price:,} THB" if used_price else "no price"
-        print(f"  {'+' if inserted else '='} {brand} {series} {chassis} {badge} [{engine_code}, {fuel}] "
-              f"{min(v['years'])}-{max(v['years'])}, {price_txt} (from {len(v['years'])} listings)")
+        if verbose:
+            price_txt = f"median used {used_price:,} THB" if used_price else "no price"
+            print(f"  {'+' if inserted else '='} {brand} {series} {chassis} {badge} [{engine_code}, {fuel}] "
+                  f"{min(v['years'])}-{max(v['years'])}, {price_txt} (from {len(v['years'])} listings)")
 
     counts.update({f"{t}_touched": len(m) for t, m in ids.items()})
     return counts
@@ -284,19 +366,22 @@ def upsert_all(db, variants):
 
 # ============================================================== driver
 
-def run(env_path, key=None, include_placeholders=False, dry_run=False):
+def run(env_path, key=None, include_placeholders=False, dry_run=False, verbose=False):
     s3, db = connect(env_path)
     try:
         key = key or newest_listings_key(s3)
         rows = read_json(s3, key)
         print(f"Silver file: s3://{CLEAN_BUCKET}/{key}  ({len(rows)} listings)")
 
-        skipped = Counter()
-        variants = build_variants(rows, include_placeholders, skipped)
-        print(f"{len(variants)} distinct variant(s); skipped listings: {dict(skipped) or 'none'}\n")
+        skipped, unknown_fuel = Counter(), Counter()
+        variants, chassis_info = build_variants(rows, include_placeholders, skipped, unknown_fuel)
+        print(f"{len(variants)} distinct variant(s); skipped listings: {dict(skipped) or 'none'}")
+        if unknown_fuel:
+            print("  no known fuel:", ", ".join(f"{k} ({n})" for k, n in unknown_fuel.most_common(10)))
+        print()
 
         with db.transaction(force_rollback=dry_run):  # all or nothing; --dry-run always rolls back
-            counts = upsert_all(db, variants)
+            counts = upsert_all(db, variants, chassis_info, verbose)
 
         print(f"\n{dict(counts)}")
         print("DRY RUN - rolled back, nothing saved." if dry_run else "Committed.")
@@ -310,5 +395,6 @@ if __name__ == "__main__":
     ap.add_argument("--key", help="a specific cleandata object to load (default: newest used_car_listings file)")
     ap.add_argument("--include-placeholders", action="store_true", help="also load rows marked PLACEHOLDER")
     ap.add_argument("--dry-run", action="store_true", help="run every query, then roll back")
+    ap.add_argument("--verbose", action="store_true", help="print every variant")
     a = ap.parse_args()
-    run(a.env_path, a.key, a.include_placeholders, a.dry_run)
+    run(a.env_path, a.key, a.include_placeholders, a.dry_run, a.verbose)

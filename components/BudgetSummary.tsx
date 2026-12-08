@@ -110,7 +110,7 @@ export default function BudgetSummary({
                 `฿${formatNum(totalMin)} – ${formatNum(totalMax)}`
               )
             ) : (
-              <span className="text-base text-[var(--muted)]">กรอกราคารถเพื่อคำนวณงบรวม</span>
+              <span className="text-base text-[var(--muted)]">ยังไม่มีข้อมูลราคามือสองของรุ่นนี้</span>
             )}
           </span>
         </span>
