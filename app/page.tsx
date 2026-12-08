@@ -1,9 +1,11 @@
 'use client';
 
 import { useEffect, useState, useMemo } from 'react';
-import { Database, Sparkles } from 'lucide-react';
 import type { Variant, InsurancePlan, CommonIssue, CatalogResponse } from '@/types/euro-car';
 import { brandOf, seriesOf } from '@/types/euro-car';
+import { brandAccent, PAINTS, type Paint } from '@/lib/car-theme';
+import TopNav from '@/components/TopNav';
+import CarStage from '@/components/CarStage';
 import CarSelector from '@/components/CarSelector';
 import ConditionSimulator from '@/components/ConditionSimulator';
 import OverhaulChecklist from '@/components/OverhaulChecklist';
@@ -18,6 +20,16 @@ const DEFAULT_MILEAGE = 95000;
 const NO_ISSUES: CommonIssue[] = [];
 const NO_INSURANCE_PLANS: InsurancePlan[] = [];
 
+function Ambient() {
+  return (
+    <div className="ambient" aria-hidden>
+      <span />
+      <span />
+      <span />
+    </div>
+  );
+}
+
 export default function HomePage() {
   const [variants, setVariants] = useState<Variant[]>([]);
   const [loading, setLoading] = useState(true);
@@ -27,6 +39,7 @@ export default function HomePage() {
   const [selectedBrand, setSelectedBrand] = useState<string>('');
   const [selectedSeries, setSelectedSeries] = useState<string>('');
   const [activeVariant, setActiveVariant] = useState<Variant | null>(null);
+  const [paint, setPaint] = useState<Paint>(PAINTS[2]);
   const [targetMileage, setTargetMileage] = useState<number>(DEFAULT_MILEAGE);
   const [targetYear, setTargetYear] = useState<number>(CURRENT_YEAR);
   const [customCarPrice, setCustomCarPrice] = useState<number>(0);
@@ -47,7 +60,7 @@ export default function HomePage() {
     setSelectedSeries(seriesOf(variant));
     setTargetMileage(DEFAULT_MILEAGE);
     setTargetYear(variant.year_end ?? CURRENT_YEAR);
-    setCustomCarPrice(variant.new_car_price_thb ?? 0);
+    setCustomCarPrice(variant.used_car_price_thb ?? 0);
     autoCheckIssues(DEFAULT_MILEAGE);
   };
 
@@ -105,14 +118,6 @@ export default function HomePage() {
       variants.filter((v) => brandOf(v) === selectedBrand && seriesOf(v) === selectedSeries),
     [variants, selectedBrand, selectedSeries]
   );
-  const stats = useMemo(
-    () => ({
-      variants: variants.length,
-      chassis: new Set(variants.map((v) => v.chassis.id)).size,
-      engines: new Set(variants.map((v) => v.engine.id)).size,
-    }),
-    [variants]
-  );
 
   // Financial Calculations
   const carAge = Math.max(1, CURRENT_YEAR - targetYear);
@@ -138,13 +143,20 @@ export default function HomePage() {
     insurancePlans.find((p) => p.id === selectedInsuranceId) || insurancePlans[0];
   const insuranceCost = activeInsurance ? calculatePremium(activeInsurance) : 0;
 
+  const accentStyle = { '--accent': brandAccent(selectedBrand) } as React.CSSProperties;
+
   // Loading & Error States
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-400">
-        <div className="animate-pulse flex flex-col items-center gap-3">
-          <div className="w-10 h-10 rounded-full border-2 border-sky-400 border-t-transparent animate-spin" />
-          <p className="text-sm font-mono">Loading Euro Car Market Data from /api/catalog...</p>
+      <div className="relative grid min-h-screen place-items-center" style={accentStyle}>
+        <Ambient />
+        <div className="relative z-10 flex flex-col items-center gap-5">
+          <span className="text-[13px] font-medium uppercase tracking-[0.32em] text-white/80">
+            Build Your Euro
+          </span>
+          <div className="h-px w-48 overflow-hidden bg-white/10">
+            <div className="h-full w-1/3 animate-[drift_1.2s_ease-in-out_infinite_alternate] bg-white/70" />
+          </div>
         </div>
       </div>
     );
@@ -152,54 +164,39 @@ export default function HomePage() {
 
   if (error || !activeVariant) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
-        <div className="bg-rose-950/40 border border-rose-500/40 rounded-2xl p-6 max-w-md text-rose-200">
-          <h2 className="font-bold text-lg mb-1">Database Connection Error</h2>
-          <p className="text-sm">{error || 'No vehicle data found in the variants table.'}</p>
+      <div className="relative grid min-h-screen place-items-center p-6" style={accentStyle}>
+        <Ambient />
+        <div className="glass relative z-10 max-w-md rounded-[28px] p-8">
+          <div className="eyebrow text-rose-300/80">เชื่อมต่อฐานข้อมูลไม่สำเร็จ</div>
+          <p className="mt-3 text-sm text-white/80">
+            {error || 'No vehicle data found in the variants table.'}
+          </p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-sky-950/25 via-slate-950 to-slate-950 text-slate-100">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Top Header + Data Pill */}
-        <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800/90 pb-6 mb-8">
-          <div>
-            <div className="flex items-center gap-2 text-sky-400 text-xs font-mono uppercase tracking-wider mb-1">
-              <Sparkles className="w-4 h-4" />
-              <span>Thailand Used Euro Car TCO & Overhaul Planner</span>
-            </div>
-            <h1 className="text-3xl font-bold tracking-tight text-white">Build Your Euro Car</h1>
-            <p className="text-slate-400 text-sm mt-1">
-              ประเมินราคากลางรถยุโรปมือสอง + งบเก็บงานอู่นอกตามอาการประจำรุ่น + เบี้ยประกันปีแรก
-            </p>
-          </div>
+    <div className="relative min-h-screen" style={accentStyle}>
+      <Ambient />
 
-          <div className="bg-slate-900/90 border border-slate-800 rounded-xl px-4 py-3 flex items-center gap-3 text-xs">
-            <Database className="w-5 h-5 text-sky-400 shrink-0" />
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-slate-200">Supabase Live Data</span>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 font-mono text-[11px]">
-                  {stats.variants} variants
-                </span>
-              </div>
-              <p className="text-slate-400 mt-0.5">
-                {brands.length} brands • {stats.chassis} chassis • {stats.engines} engines
-              </p>
-            </div>
-          </div>
-        </header>
+      <TopNav
+        brands={brands}
+        selectedBrand={selectedBrand}
+        onSelectBrand={handleSelectBrand}
+        variantCount={variants.length}
+      />
 
-        {/* Main 2-Column Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          <div className="lg:col-span-8 space-y-6">
+      <main className="relative z-10 mx-auto grid max-w-[1600px] grid-cols-[minmax(0,1fr)] lg:grid-cols-[minmax(0,1fr)_minmax(400px,480px)]">
+        {/* Stage: sticky on desktop, hero on mobile */}
+        <section className="h-[78vh] min-h-[540px] lg:sticky lg:top-0 lg:h-screen">
+          <CarStage variant={activeVariant} paint={paint} onPaintChange={setPaint} />
+        </section>
+
+        {/* Configurator panel */}
+        <div className="relative px-3 pb-6 sm:px-5 lg:pt-24">
+          <div className="space-y-4">
             <CarSelector
-              brands={brands}
-              selectedBrand={selectedBrand}
-              onSelectBrand={handleSelectBrand}
               seriesList={seriesList}
               selectedSeries={selectedSeries}
               onSelectSeries={handleSelectSeries}
@@ -238,7 +235,8 @@ export default function HomePage() {
             />
           </div>
 
-          <div className="lg:col-span-4">
+          {/* Budget dock */}
+          <div className="sticky bottom-3 z-20 mt-4 sm:bottom-5">
             <BudgetSummary
               activeVariant={activeVariant}
               targetYear={targetYear}
@@ -252,7 +250,7 @@ export default function HomePage() {
             />
           </div>
         </div>
-      </div>
+      </main>
     </div>
   );
 }

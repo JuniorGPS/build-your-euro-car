@@ -38,7 +38,7 @@ export interface Variant {
   factory_hp: number | null;
   year_start: number;
   year_end: number | null; // null = still in production
-  new_car_price_thb: number | null;
+  used_car_price_thb: number | null; // median asking price of used listings (set by etl/data/load.py)
   chassis: Chassis;
   engine: Engine;
 }

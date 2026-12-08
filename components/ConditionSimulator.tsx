@@ -1,7 +1,8 @@
 'use client';
 
-import { Gauge, RotateCcw } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import type { Variant } from '@/types/euro-car';
+import Step from '@/components/ui/Step';
 
 interface Props {
   activeVariant: Variant;
@@ -15,6 +16,8 @@ interface Props {
   defaultMileage: number;
 }
 
+const MIN_KM = 20000;
+const MAX_KM = 200000;
 const formatNum = (n: number) => new Intl.NumberFormat('th-TH').format(Math.round(n));
 
 export default function ConditionSimulator({
@@ -29,124 +32,131 @@ export default function ConditionSimulator({
   defaultMileage,
 }: Props) {
   const lastYear = Math.min(activeVariant.year_end ?? currentYear, currentYear);
-  const referencePrice = activeVariant.new_car_price_thb;
+  const referencePrice = activeVariant.used_car_price_thb;
   const yearOptions = Array.from(
     { length: Math.max(1, lastYear - activeVariant.year_start + 1) },
     (_, i) => activeVariant.year_start + i
   );
 
   const presets = [
-    { label: 'ไมล์น้อย (60k)', value: 60000 },
-    { label: 'ค่าเฉลี่ยตลาด', value: defaultMileage },
-    { label: 'ไมล์เยอะ (140k)', value: 140000 },
+    { label: 'ไมล์น้อย', value: 60000 },
+    { label: 'ค่าเฉลี่ย', value: defaultMileage },
+    { label: 'ไมล์เยอะ', value: 140000 },
   ];
 
+  const fill = ((targetMileage - MIN_KM) / (MAX_KM - MIN_KM)) * 100;
+
   return (
-    <section className="bg-slate-900/80 border border-slate-800/90 rounded-2xl p-6 shadow-sm">
-      <div className="flex items-center gap-3 mb-5">
-        <span className="flex items-center justify-center w-7 h-7 rounded-lg bg-sky-500/15 text-sky-400 font-mono text-xs font-bold border border-sky-500/30">
-          02
-        </span>
-        <div className="flex items-center gap-2">
-          <Gauge className="w-5 h-5 text-sky-400" />
-          <h2 className="text-lg font-semibold text-white">จำลองสภาพรถคันที่เล็งไว้</h2>
+    <Step id="condition" index="02" title="สภาพรถคันที่เล็งไว้" subtitle="เลขไมล์ ปีจดทะเบียน และราคาที่ต่อรองได้">
+      {/* Mileage */}
+      <div>
+        <div className="flex items-end justify-between">
+          <span className="eyebrow">เลขไมล์</span>
+          <span className="text-3xl font-light tabular-nums text-white">
+            {formatNum(targetMileage)}
+            <span className="ml-1.5 text-sm text-[var(--muted)]">กม.</span>
+          </span>
         </div>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {/* Mileage Control */}
-        <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-3">
-              <label className="text-sm font-medium text-slate-300">เลขไมล์บนหน้าปัด</label>
-              <span className="text-base font-bold text-sky-400 font-mono">
-                {formatNum(targetMileage)} กม.
-              </span>
-            </div>
-
-            <input
-              type="range"
-              min={20000}
-              max={200000}
-              step={5000}
-              value={targetMileage}
-              onChange={(e) => onMileageChange(Number(e.target.value))}
-              className="w-full accent-sky-400 cursor-pointer"
-            />
-
-            <div className="flex justify-between text-[11px] text-slate-500 mt-1.5">
-              <span>20,000 กม.</span>
-              <span>200,000 กม.</span>
-            </div>
-          </div>
-
-          {/* Quick Scenario Presets */}
-          <div className="flex flex-wrap gap-1.5 mt-4 pt-3 border-t border-slate-800/80">
-            {presets.map((preset) => (
+        <input
+          type="range"
+          min={MIN_KM}
+          max={MAX_KM}
+          step={5000}
+          value={targetMileage}
+          onChange={(e) => onMileageChange(Number(e.target.value))}
+          className="slider mt-3"
+          style={{ '--fill': `${fill}%` } as React.CSSProperties}
+          aria-label="เลขไมล์"
+        />
+        <div className="mt-1 flex justify-between text-[11px] text-[var(--faint)]">
+          <span>20,000</span>
+          <span>200,000</span>
+        </div>
+        <div className="mt-3 flex gap-2">
+          {presets.map((p) => {
+            const active = targetMileage === p.value;
+            return (
               <button
-                key={preset.label}
+                key={p.label}
                 type="button"
-                onClick={() => onMileageChange(preset.value)}
-                className={`text-[11px] px-2.5 py-1 rounded-lg border transition cursor-pointer ${
-                  targetMileage === preset.value
-                    ? 'bg-sky-500/15 border-sky-400/50 text-sky-300'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                onClick={() => onMileageChange(p.value)}
+                className={`flex-1 whitespace-nowrap rounded-full border px-2 py-1.5 text-[11px] transition-all sm:px-3 sm:text-xs duration-300 ${
+                  active
+                    ? 'border-white/60 bg-white/10 text-white'
+                    : 'border-white/10 text-white/55 hover:border-white/25 hover:text-white'
                 }`}
               >
-                {preset.label}
+                {p.label} · {formatNum(p.value / 1000)}k
               </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Year & Negotiated Price */}
-        <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <label className="text-sm text-slate-300">ปีจดทะเบียน</label>
-            <select
-              value={targetYear}
-              onChange={(e) => onYearChange(Number(e.target.value))}
-              className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white focus:outline-none focus:border-sky-400"
-            >
-              {yearOptions.map((yr) => (
-                <option key={yr} value={yr}>
-                  ปี {yr} (อายุ {Math.max(1, currentYear - yr)} ปี)
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between gap-3">
-              <label className="text-sm text-slate-300">ราคาที่ตั้งขาย / ต่อรองได้</label>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="number"
-                  step={10000}
-                  value={customCarPrice}
-                  onChange={(e) => onPriceChange(Math.max(0, Number(e.target.value)))}
-                  className="w-32 text-right bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm font-semibold text-white font-mono focus:outline-none focus:border-sky-400"
-                />
-                {referencePrice !== null && customCarPrice !== referencePrice && (
-                  <button
-                    type="button"
-                    onClick={() => onPriceChange(referencePrice)}
-                    title="รีเซ็ตเป็นราคารถใหม่"
-                    className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-            <p className="text-[11px] text-slate-500 text-right mt-1.5">
-              {referencePrice !== null
-                ? `ราคารถใหม่ในไทย: ฿${formatNum(referencePrice)}`
-                : 'ยังไม่มีข้อมูลราคาตลาด — กรอกราคาที่ตั้งขายเอง'}
-            </p>
-          </div>
+            );
+          })}
         </div>
       </div>
-    </section>
+
+      {/* Year */}
+      <div className="mt-8">
+        <div className="flex items-end justify-between">
+          <span className="eyebrow">ปีจดทะเบียน</span>
+          <span className="text-xs text-[var(--muted)]">
+            อายุรถ {Math.max(1, currentYear - targetYear)} ปี
+          </span>
+        </div>
+        <div className="no-scrollbar -mx-1 mt-3 flex gap-1.5 overflow-x-auto px-1 pb-1">
+          {yearOptions.map((yr) => {
+            const active = yr === targetYear;
+            return (
+              <button
+                key={yr}
+                type="button"
+                onClick={() => onYearChange(yr)}
+                className={`shrink-0 rounded-xl border px-3.5 py-2 text-sm tabular-nums transition-all duration-300 ${
+                  active
+                    ? 'border-transparent bg-white text-black'
+                    : 'border-white/10 text-white/60 hover:border-white/25 hover:text-white'
+                }`}
+              >
+                {yr}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Price */}
+      <div className="mt-8">
+        <label htmlFor="price" className="eyebrow">
+          ราคาที่ตั้งขาย / ต่อรองได้
+        </label>
+        <div className="mt-3 flex items-center gap-2 rounded-2xl border border-white/10 bg-black/25 px-4 py-3 transition-colors focus-within:border-[var(--accent)]">
+          <span className="text-xl font-light text-[var(--muted)]">฿</span>
+          <input
+            id="price"
+            type="number"
+            inputMode="numeric"
+            step={10000}
+            min={0}
+            value={customCarPrice || ''}
+            placeholder="0"
+            onChange={(e) => onPriceChange(Math.max(0, Number(e.target.value)))}
+            className="min-w-0 flex-1 bg-transparent text-2xl font-light tabular-nums text-white outline-none placeholder:text-white/20 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
+          />
+          {referencePrice !== null && customCarPrice !== referencePrice && (
+            <button
+              type="button"
+              onClick={() => onPriceChange(referencePrice)}
+              title="รีเซ็ตเป็นราคากลางรถมือสอง"
+              className="rounded-full p-2 text-white/50 transition hover:bg-white/10 hover:text-white"
+            >
+              <RotateCcw className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+        <p className="mt-2 text-xs text-[var(--faint)]">
+          {referencePrice !== null
+            ? `ราคากลางรถมือสองในตลาด ฿${formatNum(referencePrice)}`
+            : 'ยังไม่มีข้อมูลราคาตลาด กรอกราคาที่ผู้ขายตั้งไว้ได้เลย'}
+        </p>
+      </div>
+    </Step>
   );
 }

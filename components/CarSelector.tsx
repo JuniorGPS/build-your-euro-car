@@ -1,46 +1,28 @@
 'use client';
 
-import { Car } from 'lucide-react';
+import { Check } from 'lucide-react';
 import type { Variant } from '@/types/euro-car';
-import { formatYears, seriesOf } from '@/types/euro-car';
+import { formatYears } from '@/types/euro-car';
+import Step from '@/components/ui/Step';
 
 interface Props {
-  brands: string[];
-  selectedBrand: string;
-  onSelectBrand: (brand: string) => void;
   seriesList: string[];
   selectedSeries: string;
   onSelectSeries: (series: string) => void;
-  variants: Variant[]; // variants of the selected brand + series
+  variants: Variant[]; // variants of the selected brand + series, sorted by the API
   activeVariant: Variant;
   onSelectVariant: (variant: Variant) => void;
 }
 
-const fuelBadge = (fuel: string) => {
-  switch (fuel) {
-    case 'phev':
-    case 'hybrid':
-      return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
-    case 'diesel':
-      return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
-    case 'electric':
-      return 'bg-violet-500/15 text-violet-300 border-violet-500/30';
-    default:
-      return 'bg-sky-500/15 text-sky-300 border-sky-500/30';
-  }
+const FUEL_SHORT: Record<string, string> = {
+  petrol: 'Petrol',
+  diesel: 'Diesel',
+  hybrid: 'Hybrid',
+  phev: 'PHEV',
+  electric: 'EV',
 };
 
-const pillClass = (active: boolean) =>
-  `px-4 py-2 rounded-xl text-sm font-medium transition-all cursor-pointer ${
-    active
-      ? 'bg-sky-400 text-slate-950 font-semibold shadow-lg shadow-sky-400/20'
-      : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800 hover:text-white'
-  }`;
-
 export default function CarSelector({
-  brands,
-  selectedBrand,
-  onSelectBrand,
   seriesList,
   selectedSeries,
   onSelectSeries,
@@ -48,8 +30,8 @@ export default function CarSelector({
   activeVariant,
   onSelectVariant,
 }: Props) {
-  // Group the series' variants by chassis generation (already sorted by the API)
-  const byChassis = variants.reduce<{ chassis: Variant['chassis']; items: Variant[] }[]>(
+  // Group by chassis generation, keeping API order
+  const generations = variants.reduce<{ chassis: Variant['chassis']; items: Variant[] }[]>(
     (groups, v) => {
       const last = groups[groups.length - 1];
       if (last && last.chassis.id === v.chassis.id) last.items.push(v);
@@ -60,33 +42,9 @@ export default function CarSelector({
   );
 
   return (
-    <section className="bg-slate-900/80 border border-slate-800/90 rounded-2xl p-6 shadow-sm">
-      <div className="flex items-center gap-3 mb-5">
-        <span className="flex items-center justify-center w-7 h-7 rounded-lg bg-sky-500/15 text-sky-400 font-mono text-xs font-bold border border-sky-500/30">
-          01
-        </span>
-        <div className="flex items-center gap-2">
-          <Car className="w-5 h-5 text-sky-400" />
-          <h2 className="text-lg font-semibold text-white">เลือกรุ่นและรหัสเครื่องยนต์</h2>
-        </div>
-      </div>
-
-      {/* Brand pills */}
-      <div className="flex flex-wrap gap-2 mb-3">
-        {brands.map((brand) => (
-          <button
-            key={brand}
-            type="button"
-            onClick={() => onSelectBrand(brand)}
-            className={pillClass(brand === selectedBrand)}
-          >
-            {brand}
-          </button>
-        ))}
-      </div>
-
-      {/* Series pills */}
-      <div className="flex flex-wrap gap-1.5 mb-5">
+    <Step id="model" index="01" title="เลือกรุ่นรถ" subtitle="ซีรีส์ เจเนอเรชัน และรุ่นย่อยเครื่องยนต์">
+      {/* Series segmented control */}
+      <div className="no-scrollbar -mx-1 mb-6 flex gap-1 overflow-x-auto rounded-full border border-white/10 bg-black/25 p-1">
         {seriesList.map((series) => {
           const active = series === selectedSeries;
           return (
@@ -94,10 +52,10 @@ export default function CarSelector({
               key={series}
               type="button"
               onClick={() => onSelectSeries(series)}
-              className={`px-3 py-1 rounded-lg text-xs border transition cursor-pointer ${
+              className={`flex-1 shrink-0 whitespace-nowrap rounded-full px-4 py-2 text-sm transition-all duration-300 ${
                 active
-                  ? 'bg-sky-500/15 border-sky-400/50 text-sky-300'
-                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                  ? 'bg-white/90 text-black shadow-[0_4px_18px_rgba(0,0,0,.35)]'
+                  : 'text-white/60 hover:text-white'
               }`}
             >
               {series}
@@ -106,74 +64,64 @@ export default function CarSelector({
         })}
       </div>
 
-      {/* Variants grouped by chassis */}
-      <div className="space-y-5">
-        {byChassis.map(({ chassis, items }) => (
+      <div className="space-y-6">
+        {generations.map(({ chassis, items }) => (
           <div key={chassis.id}>
-            <div className="flex items-baseline gap-2 mb-2">
-              <span className="text-sm font-bold text-white font-mono">{chassis.chassis_code}</span>
-              <span className="text-xs text-slate-500">
-                {seriesOf(items[0])} • {formatYears(chassis.year_start, chassis.year_end)}
-                {chassis.body_type ? ` • ${chassis.body_type}` : ''}
+            <div className="mb-2 flex items-baseline justify-between px-1">
+              <span className="font-mono text-sm tracking-wider text-white">{chassis.chassis_code}</span>
+              <span className="text-xs text-[var(--faint)]">
+                {formatYears(chassis.year_start, chassis.year_end)}
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <ul className="overflow-hidden rounded-2xl border border-white/[0.07] bg-black/20">
               {items.map((variant) => {
-                const isSelected = variant.id === activeVariant.id;
+                const selected = variant.id === activeVariant.id;
                 return (
-                  <button
-                    key={variant.id}
-                    type="button"
-                    onClick={() => onSelectVariant(variant)}
-                    className={`text-left p-4 rounded-xl border transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-slate-800/90 border-sky-400 ring-1 ring-sky-400/40 shadow-md'
-                        : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-mono text-slate-400">
-                        ตัวถัง {chassis.chassis_code}
-                      </span>
+                  <li key={variant.id} className="border-b border-white/[0.06] last:border-0">
+                    <button
+                      type="button"
+                      onClick={() => onSelectVariant(variant)}
+                      aria-pressed={selected}
+                      className={`group flex w-full items-center gap-4 px-4 py-3.5 text-left transition-colors duration-300 ${
+                        selected ? 'bg-[var(--accent-soft)]' : 'hover:bg-white/[0.04]'
+                      }`}
+                    >
                       <span
-                        className={`text-[11px] px-2 py-0.5 rounded-md border font-medium uppercase ${fuelBadge(
-                          variant.engine.fuel
-                        )}`}
+                        className={`grid h-5 w-5 shrink-0 place-items-center rounded-full border transition-all duration-300 ${
+                          selected
+                            ? 'border-[var(--accent)] bg-[var(--accent)] text-black'
+                            : 'border-white/25 group-hover:border-white/50'
+                        }`}
                       >
-                        {variant.engine.fuel} ({variant.engine.engine_code})
+                        {selected && <Check className="h-3 w-3" strokeWidth={3} />}
                       </span>
-                    </div>
 
-                    <div className="text-lg font-bold text-white mt-1.5">{variant.badge}</div>
-
-                    <div className="grid grid-cols-3 gap-2 text-xs text-slate-400 mt-3 pt-3 border-t border-slate-800/80">
-                      <div>
-                        <span className="block text-[11px] text-slate-500">แรงม้า</span>
-                        <span className="text-slate-200 font-semibold">
-                          {variant.factory_hp ? `${variant.factory_hp} hp` : '—'}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[11px] text-slate-500">สูบ</span>
-                        <span className="text-slate-200 font-semibold">
-                          {variant.engine.cylinders ?? '—'}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="block text-[11px] text-slate-500">ปีผลิต</span>
-                        <span className="text-slate-200 font-semibold">
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-base text-white">{variant.badge}</span>
+                        <span className="mt-0.5 block truncate text-xs text-[var(--muted)]">
+                          {FUEL_SHORT[variant.engine.fuel] ?? variant.engine.fuel} ·{' '}
+                          <span className="font-mono">{variant.engine.engine_code}</span> ·{' '}
                           {formatYears(variant.year_start, variant.year_end)}
                         </span>
-                      </div>
-                    </div>
-                  </button>
+                      </span>
+
+                      <span className="shrink-0 text-right">
+                        <span className="block text-lg font-light text-white">
+                          {variant.factory_hp ?? '—'}
+                        </span>
+                        <span className="block text-[10px] uppercase tracking-widest text-[var(--faint)]">
+                          hp
+                        </span>
+                      </span>
+                    </button>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
           </div>
         ))}
       </div>
-    </section>
+    </Step>
   );
 }

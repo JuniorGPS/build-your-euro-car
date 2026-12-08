@@ -4,7 +4,7 @@ import type { Variant } from '@/types/euro-car';
 
 // variants → chassis → series → brands, plus the engine, in one request.
 const VARIANT_SELECT = `
-  id, badge, factory_hp, year_start, year_end, new_car_price_thb,
+  id, badge, factory_hp, year_start, year_end, used_car_price_thb,
   chassis:chassis!inner (
     id, chassis_code, body_type, year_start, year_end,
     series:series!inner ( id, name, brand:brands!inner ( id, name, country ) )

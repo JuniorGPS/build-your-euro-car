@@ -1,8 +1,10 @@
 'use client';
 
-import { Calculator } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronUp } from 'lucide-react';
 import type { Variant, InsurancePlan } from '@/types/euro-car';
 import { brandOf } from '@/types/euro-car';
+import Glass from '@/components/ui/Glass';
 
 interface Props {
   activeVariant: Variant;
@@ -29,91 +31,95 @@ export default function BudgetSummary({
   activeInsurance,
   insuranceCost,
 }: Props) {
+  const [open, setOpen] = useState(false);
+
   const maintenanceMid = Math.round((maintenanceMin + maintenanceMax) / 2);
   const totalMin = customCarPrice + maintenanceMin + insuranceCost;
   const totalMax = customCarPrice + maintenanceMax + insuranceCost;
-  const totalMid = Math.max(1, customCarPrice + maintenanceMid + insuranceCost);
+  const rawMid = customCarPrice + maintenanceMid + insuranceCost;
+  const totalMid = Math.max(1, rawMid);
+  const hasTotal = rawMid > 0;
 
-  const carPct = Math.round((customCarPrice / totalMid) * 100);
-  const maintPct = Math.round((maintenanceMid / totalMid) * 100);
-  const hasTotal = customCarPrice + maintenanceMid + insuranceCost > 0;
+  const carPct = hasTotal ? Math.round((customCarPrice / totalMid) * 100) : 0;
+  const maintPct = hasTotal ? Math.round((maintenanceMid / totalMid) * 100) : 0;
   const insPct = hasTotal ? Math.max(0, 100 - carPct - maintPct) : 0;
 
+  const rows = [
+    { label: 'ตัวรถมือสอง', value: `฿${formatNum(customCarPrice)}`, dot: 'bg-white' },
+    {
+      label: `งบเก็บงาน · ${maintenanceCount} รายการ`,
+      value: `฿${formatNum(maintenanceMin)}–${formatNum(maintenanceMax)}`,
+      dot: 'bg-amber-300',
+    },
+    {
+      label: `ประกันภัย${activeInsurance ? ` · ชั้น ${activeInsurance.tier}` : ''}`,
+      value: `฿${formatNum(insuranceCost)}`,
+      dot: 'bg-emerald-300',
+    },
+  ];
+
   return (
-    <aside className="sticky top-6 bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl">
-      <div className="flex items-center gap-2.5 text-lg font-bold text-white pb-4 border-b border-slate-800">
-        <Calculator className="w-5 h-5 text-sky-400" />
-        <h2>สรุปงบออกรถสุทธิ (TCO)</h2>
-      </div>
-
-      {/* Selected Vehicle Summary */}
-      <div className="mt-4 bg-slate-950/60 border border-slate-800/80 rounded-xl p-3.5">
-        <div className="text-[11px] uppercase tracking-wider text-slate-500">รุ่นรถที่เลือก</div>
-        <div className="text-base font-bold text-white mt-0.5">
-          {brandOf(activeVariant)} {activeVariant.badge} ({activeVariant.chassis.chassis_code})
-        </div>
-        <div className="text-xs text-slate-400 mt-1">
-          ปี {targetYear} • ไมล์ {formatNum(targetMileage)} กม. • เครื่อง{' '}
-          {activeVariant.engine.engine_code}
-          {activeVariant.factory_hp ? ` • ${activeVariant.factory_hp} hp` : ''}
-        </div>
-      </div>
-
-      {/* Itemized Breakdown */}
-      <div className="mt-5 space-y-3 text-sm">
-        <div className="flex justify-between items-center">
-          <span className="text-slate-400">1. ตัวรถมือสอง</span>
-          <span className="font-semibold text-white font-mono">฿{formatNum(customCarPrice)}</span>
-        </div>
-
-        <div className="flex justify-between items-center">
-          <span className="text-slate-400">2. งบเก็บงาน ({maintenanceCount} รายการ)</span>
-          <span className="font-semibold text-amber-300 font-mono">
-            ฿{formatNum(maintenanceMin)} – {formatNum(maintenanceMax)}
-          </span>
-        </div>
-
-        <div className="flex justify-between items-center">
-          <span className="text-slate-400">
-            3. ประกันชั้น {activeInsurance?.tier || '-'}
-          </span>
-          <span className="font-semibold text-emerald-400 font-mono">
-            ฿{formatNum(insuranceCost)}
-          </span>
+    <Glass variant="strong" className="overflow-hidden rounded-[28px]">
+      {/* Expandable breakdown */}
+      <div
+        className={`grid transition-[grid-template-rows] duration-500 ease-[cubic-bezier(.22,1,.36,1)] ${
+          open ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="space-y-3 border-b border-white/[0.08] px-6 pb-5 pt-6">
+            <div className="eyebrow">รายละเอียดงบประมาณ</div>
+            {rows.map((r) => (
+              <div key={r.label} className="flex items-center justify-between gap-3 text-sm">
+                <span className="flex items-center gap-2.5 text-[var(--muted)]">
+                  <span className={`h-1.5 w-1.5 rounded-full ${r.dot}`} />
+                  {r.label}
+                </span>
+                <span className="tabular-nums text-white">{r.value}</span>
+              </div>
+            ))}
+            <div className="flex h-1 overflow-hidden rounded-full bg-white/10">
+              <div style={{ width: `${carPct}%` }} className="bg-white transition-all duration-700" />
+              <div style={{ width: `${maintPct}%` }} className="bg-amber-300 transition-all duration-700" />
+              <div style={{ width: `${insPct}%` }} className="bg-emerald-300 transition-all duration-700" />
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--faint)]">
+              ประมาณการจากราคาที่กรอก ค่าอะไหล่อู่นอก และเบี้ยประกันปีแรก เพื่อวางแผนงบเบื้องต้นเท่านั้น
+            </p>
+          </div>
         </div>
       </div>
 
-      {/* Cost Ratio Stacked Bar */}
-      <div className="mt-5 pt-4 border-t border-slate-800">
-        <div className="h-2.5 w-full bg-slate-800 rounded-full overflow-hidden flex">
-          <div style={{ width: `${carPct}%` }} className="bg-sky-400 transition-all" />
-          <div style={{ width: `${maintPct}%` }} className="bg-amber-400 transition-all" />
-          <div style={{ width: `${insPct}%` }} className="bg-emerald-400 transition-all" />
-        </div>
-
-        <div className="flex justify-between text-[11px] text-slate-400 mt-2">
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-sky-400" /> ตัวรถ {carPct}%
+      {/* Always-visible total */}
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-4 px-6 py-4 text-left"
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs text-[var(--muted)]">
+            {brandOf(activeVariant)} {activeVariant.badge} · {targetYear} ·{' '}
+            {formatNum(targetMileage / 1000)}k กม.
           </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-amber-400" /> เก็บงาน {maintPct}%
+          <span className="mt-0.5 block text-2xl font-light tabular-nums text-white">
+            {hasTotal ? (
+              totalMin === totalMax ? (
+                `฿${formatNum(totalMin)}`
+              ) : (
+                `฿${formatNum(totalMin)} – ${formatNum(totalMax)}`
+              )
+            ) : (
+              <span className="text-base text-[var(--muted)]">กรอกราคารถเพื่อคำนวณงบรวม</span>
+            )}
           </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-400" /> ประกัน {insPct}%
-          </span>
-        </div>
-      </div>
-
-      {/* Total Out-of-Pocket Box */}
-      <div className="mt-5 bg-gradient-to-br from-slate-950 to-slate-900 border border-slate-700/80 rounded-xl p-4">
-        <div className="text-xs text-slate-400">งบเตรียมพร้อมจบจริงโดยประมาณ</div>
-        <div className="text-2xl font-bold text-white font-mono mt-1">
-          ฿{formatNum(totalMin)} – {formatNum(totalMax)}
-        </div>
-        <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">
-          *คำนวณจากราคากลางตลาดและค่าอะไหล่อู่นอกในไทย เพื่อการวางแผนงบประมาณเบื้องต้น
-        </p>
-      </div>
-    </aside>
+        </span>
+        <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-white/15 bg-white/5 text-white/80">
+          <ChevronUp
+            className={`h-4 w-4 transition-transform duration-500 ${open ? 'rotate-180' : ''}`}
+          />
+        </span>
+      </button>
+    </Glass>
   );
 }

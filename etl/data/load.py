@@ -13,11 +13,13 @@ Steps:
                  - engine code from the row, else from ENGINE_RULES (one2car titles don't carry it)
                  - fuel/cylinders from ENGINE_INFO, mapped onto the fuel_type enum
                  - rows marked as placeholder data are skipped unless --include-placeholders
-  4. group       one variant per (chassis, badge, engine); its years = min/max model year seen
+  4. group       one variant per (chassis, badge, engine); its years = min/max model year seen,
+                 its used price = median asking price of those listings
   5. upsert      INSERT ... ON CONFLICT on each table's unique key, parents first, one transaction.
-                 Existing gold values are never overwritten: conflicts only fill NULLs, and a
-                 variant's year range can only widen.
+                 Reference values are never overwritten (conflicts only fill NULLs, a variant's
+                 year range can only widen); the used price is refreshed on every load.
 
+The used price goes into variants.used_car_price_thb (see USED_PRICE_COLUMN).
 Only used_car_listings feeds this schema. The price stats and parts datasets in cleandata
 have no gold table yet, so they aren't loaded.
 
@@ -31,6 +33,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 from collections import Counter
 from pathlib import Path
 
@@ -40,6 +43,8 @@ from botocore.config import Config
 from dotenv import load_dotenv
 
 CLEAN_BUCKET = "cleandata"
+# variants column that holds the median used price (renamed from new_car_price_thb).
+USED_PRICE_COLUMN = "used_car_price_thb"
 LISTINGS_PREFIX = "used_car_listings/"
 DEFAULT_ENV = Path(__file__).resolve().parent.parent / ".env"  # etl/.env, same as ingestion.py
 
@@ -164,8 +169,10 @@ def build_variants(rows, include_placeholders, skipped):
             continue
 
         key = (r["brand"], series_name(r["brand"], r["model"]), r["chassis_code"], r["model"], engine)
-        v = variants.setdefault(key, {"years": []})
+        v = variants.setdefault(key, {"years": [], "prices": []})
         v["years"].append(r["year"])
+        if r.get("price_thb"):
+            v["prices"].append(r["price_thb"])
     return variants
 
 
@@ -207,14 +214,17 @@ returning id
 """
 
 # Year range only ever widens; a NULL year_end ("still built") is kept.
-# factory_hp / new_car_price_thb aren't in the silver data, so they're left as they are.
-SQL_VARIANT = """
-insert into public.variants (chassis_id, engine_id, badge, year_start, year_end)
-values (%(chassis_id)s, %(engine_id)s, %(badge)s, %(year_start)s, %(year_end)s)
+# The used price is market data, so it's replaced with the newest median on every load
+# (unless this load has no prices for the variant: then the old value stays).
+# factory_hp isn't in the silver data, so it's left as it is.
+SQL_VARIANT = f"""
+insert into public.variants (chassis_id, engine_id, badge, year_start, year_end, {USED_PRICE_COLUMN})
+values (%(chassis_id)s, %(engine_id)s, %(badge)s, %(year_start)s, %(year_end)s, %(used_price)s)
 on conflict (chassis_id, badge, engine_id) do update
    set year_start = least(variants.year_start, excluded.year_start),
        year_end   = case when variants.year_end is null or excluded.year_end is null then null
-                         else greatest(variants.year_end, excluded.year_end) end
+                         else greatest(variants.year_end, excluded.year_end) end,
+       {USED_PRICE_COLUMN} = coalesce(excluded.{USED_PRICE_COLUMN}, variants.{USED_PRICE_COLUMN})
 returning id, (xmax = 0) as inserted
 """
 
@@ -255,14 +265,18 @@ def upsert_all(db, variants):
         engine_id = ids["engine"][engine_code]
 
         chassis_end = CHASSIS_YEARS.get(chassis, (None, max(v["years"])))[1]
+        # Median, not mean: one silly asking price can't drag it around
+        used_price = int(statistics.median(v["prices"])) if v["prices"] else None
         _, inserted = db.execute(SQL_VARIANT, {
             "chassis_id": chassis_id, "engine_id": engine_id, "badge": badge,
             "year_start": min(v["years"]),
             "year_end": None if chassis_end is None else max(v["years"]),  # chassis still built -> open-ended
+            "used_price": used_price,
         }).fetchone()
         counts["variants_inserted" if inserted else "variants_updated"] += 1
+        price_txt = f"median used {used_price:,} THB" if used_price else "no price"
         print(f"  {'+' if inserted else '='} {brand} {series} {chassis} {badge} [{engine_code}, {fuel}] "
-              f"{min(v['years'])}-{max(v['years'])} (from {len(v['years'])} listings)")
+              f"{min(v['years'])}-{max(v['years'])}, {price_txt} (from {len(v['years'])} listings)")
 
     counts.update({f"{t}_touched": len(m) for t, m in ids.items()})
     return counts

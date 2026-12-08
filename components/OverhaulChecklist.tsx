@@ -1,7 +1,8 @@
 'use client';
 
-import { Wrench, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { AlertTriangle, Check, Wrench } from 'lucide-react';
 import type { CommonIssue } from '@/types/euro-car';
+import Step from '@/components/ui/Step';
 
 interface Props {
   issues: CommonIssue[];
@@ -12,6 +13,20 @@ interface Props {
 
 const formatNum = (n: number) => new Intl.NumberFormat('th-TH').format(Math.round(n));
 
+export function EmptyNote({ icon, title, body }: { icon: React.ReactNode; title: string; body: string }) {
+  return (
+    <div className="flex items-start gap-4 rounded-2xl border border-dashed border-white/12 bg-black/15 p-5">
+      <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full border border-white/10 bg-white/5 text-white/60">
+        {icon}
+      </span>
+      <div>
+        <p className="text-sm text-white/85">{title}</p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--faint)]">{body}</p>
+      </div>
+    </div>
+  );
+}
+
 export default function OverhaulChecklist({
   issues,
   checkedIssueIds,
@@ -19,89 +34,68 @@ export default function OverhaulChecklist({
   targetMileage,
 }: Props) {
   return (
-    <section className="bg-slate-900/80 border border-slate-800/90 rounded-2xl p-6 shadow-sm">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
-        <div className="flex items-center gap-3">
-          <span className="flex items-center justify-center w-7 h-7 rounded-lg bg-amber-500/15 text-amber-400 font-mono text-xs font-bold border border-amber-500/30">
-            03
-          </span>
-          <div className="flex items-center gap-2">
-            <Wrench className="w-5 h-5 text-amber-400" />
-            <h2 className="text-lg font-semibold text-white">
-              ประเมินงบเก็บงานตามอาการยอดฮิต (อู่นอกเฉพาะทาง)
-            </h2>
-          </div>
-        </div>
-        <span className="text-xs text-slate-400">
-          ติ๊กออกได้หากเจ้าของเดิมมีบิลเซอร์วิสแล้ว
-        </span>
-      </div>
-
+    <Step
+      id="overhaul"
+      index="03"
+      title="งบเก็บงานตามอาการประจำรุ่น"
+      subtitle="ติ๊กออกได้ถ้าเจ้าของเดิมมีบิลเซอร์วิสแล้ว"
+    >
       {issues.length === 0 ? (
-        <p className="text-sm text-slate-400 bg-slate-950/50 border border-slate-800 rounded-xl p-4">
-          ยังไม่มีข้อมูลรายการซ่อมบำรุงสำหรับรุ่นย่อยนี้
-        </p>
+        <EmptyNote
+          icon={<Wrench className="h-4 w-4" />}
+          title="ยังไม่มีข้อมูลอาการประจำรุ่นนี้"
+          body="เมื่อเพิ่มตารางรายการซ่อมบำรุงในฐานข้อมูลแล้ว รายการจะแสดงที่นี่พร้อมช่วงราคาอะไหล่และค่าแรง"
+        />
       ) : (
-        <div className="space-y-3">
+        <ul className="space-y-2">
           {issues.map((issue) => {
-            const isChecked = checkedIssueIds.includes(issue.id);
-            const isDue = targetMileage >= issue.trigger_mileage * 0.9;
-
+            const checked = checkedIssueIds.includes(issue.id);
+            const due = targetMileage >= issue.trigger_mileage * 0.9;
             return (
-              <div
-                key={issue.id}
-                onClick={() => onToggleIssue(issue.id)}
-                className={`cursor-pointer p-4 rounded-xl border transition-all flex items-start justify-between gap-4 ${
-                  isChecked
-                    ? 'bg-amber-500/5 border-amber-500/40'
-                    : 'bg-slate-950/50 border-slate-800 opacity-65 hover:opacity-100'
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onChange={() => {}}
-                    className="mt-1 w-4 h-4 accent-amber-400 rounded cursor-pointer"
-                  />
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-slate-100">{issue.issue_title}</span>
+              <li key={issue.id}>
+                <button
+                  type="button"
+                  onClick={() => onToggleIssue(issue.id)}
+                  aria-pressed={checked}
+                  className={`flex w-full items-start gap-4 rounded-2xl border p-4 text-left transition-all duration-300 ${
+                    checked
+                      ? 'border-amber-300/30 bg-amber-300/[0.06]'
+                      : 'border-white/[0.07] bg-black/15 opacity-70 hover:opacity-100'
+                  }`}
+                >
+                  <span
+                    className={`mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border ${
+                      checked ? 'border-amber-300 bg-amber-300 text-black' : 'border-white/25'
+                    }`}
+                  >
+                    {checked && <Check className="h-3 w-3" strokeWidth={3} />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-2 text-sm text-white">
+                      {issue.issue_title}
                       {issue.is_critical && (
-                        <span className="text-[10px] px-2 py-0.5 rounded bg-rose-500/15 text-rose-400 border border-rose-500/30 font-semibold">
+                        <span className="rounded-full bg-rose-400/15 px-2 py-0.5 text-[10px] text-rose-300">
                           จุดสำคัญ
                         </span>
                       )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3 mt-1.5 text-xs">
-                      <span className="text-slate-500 font-mono">{issue.system_category}</span>
-                      {isDue ? (
-                        <span className="inline-flex items-center gap-1 text-amber-400">
-                          <AlertTriangle className="w-3.5 h-3.5" /> ถึงรอบไมล์ (
-                          {formatNum(issue.trigger_mileage)} กม.)
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-slate-500">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> รอบถัดไป{' '}
-                          {formatNum(issue.trigger_mileage)} กม.
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="text-right shrink-0">
-                  <div className="text-sm font-bold text-amber-300 font-mono">
-                    ฿{formatNum(issue.est_cost_min)} – {formatNum(issue.est_cost_max)}
-                  </div>
-                  <div className="text-[11px] text-slate-500">ค่าอะไหล่ + ค่าแรง</div>
-                </div>
-              </div>
+                    </span>
+                    <span className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--faint)]">
+                      <span className="font-mono">{issue.system_category}</span>
+                      <span className={`inline-flex items-center gap-1 ${due ? 'text-amber-300' : ''}`}>
+                        {due && <AlertTriangle className="h-3 w-3" />}
+                        {due ? 'ถึงรอบ' : 'รอบถัดไป'} {formatNum(issue.trigger_mileage)} กม.
+                      </span>
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-right text-sm tabular-nums text-amber-200">
+                    ฿{formatNum(issue.est_cost_min)}–{formatNum(issue.est_cost_max)}
+                  </span>
+                </button>
+              </li>
             );
           })}
-        </div>
+        </ul>
       )}
-    </section>
+    </Step>
   );
 }
