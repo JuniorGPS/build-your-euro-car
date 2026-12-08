@@ -1,140 +1,500 @@
+"""
+Transform every landed dump in the `rawdata` lake bucket into clean, typed datasets.
+
+    rawdata/
+      scrape_team/<landed>/.../*.json   one2car scrape (cards as raw_lines)   -> used-car listings
+      shared_drive/<landed>/sales/*.xlsx  team spreadsheet of listings         -> used-car listings
+      shared_drive/<landed>/parts/*.csv   parts + labour price sheets          -> parts prices
+
+Steps:
+  1. find work     ask ingestion.raw_file_tracking which lake files are 'landed'
+                   (one row per object_path: ingestion has logged some files twice)
+  2. extract       download each object from S3 into memory
+  3. parse         route by source/extension to a parser that returns plain dict rows
+  4. clean         normalise brands, fuels, provinces, part grades; drop invalid rows
+  5. dedupe        same listing seen in several files/landings is kept once
+  6. aggregate     price stats per brand/model/chassis/year, and per part/engine/grade
+  7. write         JSON files to an output folder
+  8. (optional)    --update-tracking marks each file 'transformed' or 'failed'
+
+Run (from the repo root):
+  python etl/data/transform.py                       # reads etl/.env, writes etl/data/clean/
+  python etl/data/transform.py --update-tracking     # also marks files transformed/failed
+  python etl/data/transform.py --env path/.env --out some/dir
+
+Needs only what ingestion.py already uses: boto3, psycopg, python-dotenv. The .xlsx files
+are read with the standard library (an .xlsx is a zip of XML), so no openpyxl/pandas.
+"""
+
+import argparse
+import csv
+import hashlib
+import io
 import json
 import os
 import re
 import statistics
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 
-INPUT_FILE = os.path.join("etl", "data", "raw_320d.json")
-OUTPUT_FILE = os.path.join("etl", "data", "clean_320d.json")
+import boto3
+import psycopg
+from botocore.config import Config
+from dotenv import load_dotenv
 
-# Reject down-payment traps, swapped cars, or heavy-accident listings
-BLACKLIST_KEYWORDS = ["ขายดาวน์", "เปลี่ยนสัญญา", "รถย้าย", "ชนหนัก", "ซาก"]
+LAKE_BUCKET = "rawdata"
+DEFAULT_ENV = Path(__file__).resolve().parent.parent / ".env"  # etl/.env, same as ingestion.py
+DEFAULT_OUT = Path(__file__).resolve().parent / "clean"         # etl/data/clean/
 
-# Default Thai market metadata per chassis so rows match your Supabase schema
-CHASSIS_META = {
-    "E90": {"variant_name": "320d SE / Sport", "engine_code": "N47", "year_start": 2008, "year_end": 2012, "new_car_price": 2799000},
-    "F30": {"variant_name": "320d M Sport", "engine_code": "B47", "year_start": 2012, "year_end": 2019, "new_car_price": 2699000},
-    "F34": {"variant_name": "320d Gran Turismo", "engine_code": "B47", "year_start": 2013, "year_end": 2020, "new_car_price": 2959000},
-    "G20": {"variant_name": "320d M Sport", "engine_code": "B47", "year_start": 2019, "year_end": 2026, "new_car_price": 2699000},
+# ===================================================================== step 1-2: find work + extract
+
+def connect(env_path):
+    load_dotenv(env_path)
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=os.getenv("S3_ENDPOINT"),
+        region_name=os.getenv("S3_REGION"),
+        aws_access_key_id=os.getenv("S3_ACCESS_KEY_ID"),
+        aws_secret_access_key=os.getenv("S3_SECRET_ACCESS_KEY"),
+        config=Config(s3={"addressing_style": "path"}),
+    )
+    db = psycopg.connect(os.getenv("DATABASE_URL"))
+    return s3, db
+
+
+def files_to_transform(db):
+    """Latest tracking row per lake path that is still 'landed' (not yet transformed)."""
+    with db.cursor() as cur:
+        # DISTINCT ON keeps the newest row per path; filter on status *after* that, so a
+        # file whose newest row says 'transformed' isn't picked up again via an older 'landed' row.
+        cur.execute(
+            """
+            select object_path, source, file_format from (
+              select distinct on (object_path) object_path, source, file_format, status
+              from ingestion.raw_file_tracking
+              where bucket = %s
+              order by object_path, status_updated_at desc
+            ) latest
+            where status = 'landed'
+            order by object_path
+            """,
+            (LAKE_BUCKET,),
+        )
+        return [{"path": p, "source": s, "format": f} for p, s, f in cur.fetchall()]
+
+
+def download(s3, path):
+    return s3.get_object(Bucket=LAKE_BUCKET, Key=path)["Body"].read()
+
+
+def mark(db, path, status, error=None):
+    now = datetime.now(timezone.utc)
+    with db.cursor() as cur:
+        cur.execute(
+            """
+            update ingestion.raw_file_tracking
+               set status = %s, status_updated_at = %s, error_message = %s
+             where bucket = %s and object_path = %s
+            """,
+            (status, now, error, LAKE_BUCKET, path),
+        )
+    db.commit()
+
+
+# ===================================================================== step 3: parsers
+
+# ---------- shared normalisers ----------
+
+BRANDS = {
+    "bmw": "BMW", "mercedes-benz": "Mercedes-Benz", "mercedes": "Mercedes-Benz", "benz": "Mercedes-Benz",
+    "audi": "Audi", "porsche": "Porsche", "volvo": "Volvo", "volkswagen": "Volkswagen", "vw": "Volkswagen",
+    "mini": "Mini", "land rover": "Land Rover",
 }
+FUELS = {"petrol": "petrol", "gasoline": "petrol", "benzin": "petrol", "diesel": "diesel",
+         "hybrid": "hybrid", "phev": "phev", "electric": "electric", "ev": "electric"}
+
+# Scrape gives Thai province names, the spreadsheets give English ones: unify on English
+PROVINCES_TH = {
+    "กรุงเทพมหานคร": "Bangkok", "นนทบุรี": "Nonthaburi", "ปทุมธานี": "Pathum Thani",
+    "สมุทรปราการ": "Samut Prakan", "นครปฐม": "Nakhon Pathom", "ชลบุรี": "Chon Buri",
+    "เชียงใหม่": "Chiang Mai", "ภูเก็ต": "Phuket", "ขอนแก่น": "Khon Kaen", "นครราชสีมา": "Nakhon Ratchasima",
+    "ราชบุรี": "Ratchaburi", "อยุธยา": "Phra Nakhon Si Ayutthaya", "ระยอง": "Rayong",
+}
+# Different English spellings of the same province
+PROVINCE_ALIASES = {"Chonburi": "Chon Buri", "Bkk": "Bangkok", "Ayutthaya": "Phra Nakhon Si Ayutthaya"}
 
 
-def parse_mileage(lines: list[str]) -> int | None:
-    for line in lines:
-        # Case 1: Range like "155 - 160K กม."
-        range_match = re.search(r"(\d+)\s*-\s*(\d+)\s*K\s*กม\.", line, re.IGNORECASE)
-        if range_match:
-            low, high = int(range_match.group(1)), int(range_match.group(2))
-            return int(((low + high) / 2) * 1000)
+def norm_brand(text):
+    return BRANDS.get((text or "").strip().lower())
 
-        # Case 2: Exact integer like "49000 กม."
-        exact_match = re.search(r"^(\d+)\s*กม\.", line)
-        if exact_match:
-            return int(exact_match.group(1))
+
+def norm_province(text):
+    text = (text or "").strip()
+    name = PROVINCES_TH.get(text, text.title() if text.isascii() else text)
+    return PROVINCE_ALIASES.get(name, name) or None
+
+
+def to_int(value):
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(str(value).replace(",", "").strip()))
+    except ValueError:
+        return None
+
+
+# ---------- 3a. one2car scrape JSON ----------
+
+SCRAPE_BLACKLIST = ["ขายดาวน์", "เปลี่ยนสัญญา", "รถย้าย", "ชนหนัก", "ซาก"]
+MIN_PRICE = 150_000  # anything lower on a card is a down payment / installment
+
+# "2025 BMW 320d 2.0 G20 (ปี 19-26) M Sport Sedan"
+# "2012 Mercedes-Benz CLS350 3.0 W218 (ปี 11-16) CDI BlueEFFI..."
+TITLE_RE = re.compile(
+    r"^(?P<year>(19|20)\d{2})\s+"
+    r"(?P<brand>Mercedes-Benz|Land Rover|\S+)\s+"
+    r"(?P<model>\S+)\s+"
+    r"(?P<litres>\d\.\d)\s+"
+    r"(?P<chassis>[A-Z]\d{2,3}[A-Z]?)\b"
+    r"(?:\s*\(ปี\s*\d{2}\s*-\s*\d{2}\))?"
+    r"(?P<trim>.*)$"
+)
+KM_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)\s*K\s*กม\.?$", re.IGNORECASE)
+KM_EXACT_RE = re.compile(r"^([\d,]+)\s*กม\.?$")
+PRICE_RE = re.compile(r"^([\d,]+)\s*บาท$")
+LISTING_ID_RE = re.compile(r"/(\d+)/?$")
+DIESEL_RE = re.compile(r"\b(CDI|BlueTEC|TDI)\b|^\d{3}d\b", re.IGNORECASE)
+PETROL_RE = re.compile(r"\b(CGI|TFSI|TSI)\b|^\d{3}i\b", re.IGNORECASE)
+
+
+def parse_scrape_json(data, path):
+    payload = json.loads(data)
+    scraped_at = payload.get("extracted_at")
+    rows, rejects = [], Counter()
+
+    for card in payload.get("listings", []):
+        lines = [l.strip() for l in card.get("raw_lines", []) if l and l.strip()]
+        blob = " ".join(lines)
+        if any(w in blob for w in SCRAPE_BLACKLIST):
+            rejects["blacklisted"] += 1
+            continue
+
+        title = next((m for l in lines if (m := TITLE_RE.match(l))), None)
+        if not title or not norm_brand(title["brand"]):
+            rejects["no_title_or_not_euro"] += 1
+            continue
+
+        km_low = km_high = None
+        for l in lines:
+            if m := KM_RANGE_RE.match(l):
+                km_low, km_high = int(m[1]) * 1000, int(m[2]) * 1000
+                break
+            if m := KM_EXACT_RE.match(l):
+                km_low = km_high = int(m[1].replace(",", ""))
+                break
+
+        prices = [int(m[1].replace(",", "")) for l in lines if (m := PRICE_RE.match(l))]
+        prices = [p for p in prices if p >= MIN_PRICE]
+
+        province = None
+        for i, l in enumerate(lines):
+            if l.startswith("เกียร์") and i + 1 < len(lines):
+                province = lines[i + 1]
+                break
+
+        trim = title["trim"].replace("...", "").strip()
+        model = title["model"]
+        fuel = "diesel" if DIESEL_RE.search(trim) or DIESEL_RE.search(model) else \
+               "petrol" if PETROL_RE.search(trim) or PETROL_RE.search(model) else None
+
+        url = (card.get("url") or "").split("?")[0]
+        id_match = LISTING_ID_RE.search(url)
+
+        rows.append({
+            "source": "one2car",
+            "source_listing_id": id_match[1] if id_match else None,
+            "listing_date": (scraped_at or "")[:10] or None,
+            "brand": norm_brand(title["brand"]),
+            "model": model,
+            "trim": trim or None,
+            "chassis_code": title["chassis"].upper(),
+            "engine_code": None,  # one2car titles don't carry it
+            "engine_litres": float(title["litres"]),
+            "fuel": fuel,
+            "year": int(title["year"]),
+            "mileage_km_low": km_low,
+            "mileage_km_high": km_high,
+            "price_thb": prices[-1] if prices else None,
+            "province": norm_province(province),
+            "seller_type": "dealer" if "รถดีลเลอร์" in lines else "private",
+            "url": url,
+        })
+    return {"listings": rows}, rejects
+
+
+# ---------- 3b. shared-drive sales spreadsheet (.xlsx, read with stdlib) ----------
+
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+def read_xlsx_first_sheet(data):
+    """Return the first worksheet as a list of row lists. Handles shared + inline strings and numbers."""
+    z = zipfile.ZipFile(io.BytesIO(data))
+    shared = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+        shared = ["".join(t.text or "" for t in si.iter(f"{{{NS['m']}}}t")) for si in root.findall("m:si", NS)]
+
+    sheet = sorted(n for n in z.namelist() if n.startswith("xl/worksheets/sheet"))[0]
+    root = ET.fromstring(z.read(sheet))
+    out = []
+    for row in root.iter(f"{{{NS['m']}}}row"):
+        cells = {}
+        for c in row.findall("m:c", NS):
+            col = re.match(r"[A-Z]+", c.get("r"))[0]
+            idx = 0
+            for ch in col:
+                idx = idx * 26 + (ord(ch) - 64)
+            kind = c.get("t")
+            if kind == "inlineStr":
+                value = "".join(t.text or "" for t in c.iter(f"{{{NS['m']}}}t"))
+            elif kind == "s":
+                value = shared[int(c.find("m:v", NS).text)]
+            else:
+                v = c.find("m:v", NS)
+                value = v.text if v is not None else None
+            cells[idx - 1] = value
+        out.append([cells.get(i) for i in range(max(cells) + 1)] if cells else [])
+    return out
+
+
+ENGINE_RE = re.compile(r"^(?P<litres>\d\.\d)\s+(?P<fuel>\w+)\s+(?P<code>\S+)$")  # "2.0 Diesel B47"
+
+
+def parse_sales_xlsx(data, path):
+    table = read_xlsx_first_sheet(data)
+    header = [str(h).strip().lower() for h in table[0]]
+    rows, rejects = [], Counter()
+
+    for raw in table[1:]:
+        r = dict(zip(header, raw))
+        if not any(raw):
+            continue
+        eng = ENGINE_RE.match((r.get("engine") or "").strip())
+        brand = norm_brand(r.get("brand"))
+        if not brand:
+            rejects["not_euro_brand"] += 1
+            continue
+        km = to_int(r.get("mileage_km"))
+        rows.append({
+            "source": "shared_drive",
+            "source_listing_id": None,
+            "listing_date": (r.get("listing_date") or "")[:10] or None,
+            "brand": brand,
+            "model": (r.get("model") or "").strip() or None,
+            "trim": None,
+            "chassis_code": (r.get("chassis") or "").strip().upper() or None,
+            "engine_code": eng["code"].upper() if eng else None,
+            "engine_litres": float(eng["litres"]) if eng else None,
+            "fuel": FUELS.get(eng["fuel"].lower()) if eng else None,
+            "year": to_int(r.get("year")),
+            "mileage_km_low": km,
+            "mileage_km_high": km,
+            "price_thb": to_int(r.get("price_thb")),
+            "province": norm_province(r.get("province")),
+            "seller_type": None,
+            "url": None,
+            "is_placeholder": "placeholder" in (r.get("notes") or "").lower(),
+        })
+    return {"listings": rows}, rejects
+
+
+# ---------- 3c. shared-drive parts price CSV ----------
+
+GRADES = {"oem": "OEM", "oe supplier": "OES", "oes": "OES", "aftermarket": "Aftermarket"}
+
+
+def parse_parts_csv(data, path):
+    text = data.decode("utf-8-sig")  # -sig strips the BOM Excel likes to add
+    rows, rejects = [], Counter()
+    for r in csv.DictReader(io.StringIO(text)):
+        part = (r.get("part_name") or "").strip()
+        engine = (r.get("engine_code") or "").strip().upper()
+        price, labour = to_int(r.get("part_price_thb")), to_int(r.get("labour_thb"))
+        if not (part and engine and price is not None):
+            rejects["incomplete"] += 1
+            continue
+        rows.append({
+            "part_name": part[0].upper() + part[1:],
+            "engine_code": engine,
+            "part_grade": GRADES.get((r.get("part_grade") or "").strip().lower(), "Unknown"),
+            "part_price_thb": price,
+            "labour_thb": labour or 0,
+            "total_thb": price + (labour or 0),
+            "is_placeholder": "placeholder" in (r.get("notes") or "").lower(),
+        })
+    return {"parts": rows}, rejects
+
+
+# ---------- router ----------
+
+def pick_parser(path):
+    p = PurePosixPath(path)
+    ext = p.suffix.lower()
+    if p.parts[0] == "scrape_team" and ext == ".json":
+        return parse_scrape_json
+    if p.parts[0] == "shared_drive" and "sales" in p.parts and ext == ".xlsx":
+        return parse_sales_xlsx
+    if p.parts[0] == "shared_drive" and "parts" in p.parts and ext == ".csv":
+        return parse_parts_csv
     return None
 
 
-def parse_price(lines: list[str]) -> int | None:
-    matched_prices = []
-    for line in lines:
-        # Match standalone price lines like "1,059,000 บาท" (ignores "ราคาเฉลี่ย" lines)
-        price_match = re.match(r"^([\d,]+)\s*บาท$", line.strip())
-        if price_match:
-            value = int(price_match.group(1).replace(",", ""))
-            if value >= 150000:  # Ignore accidental down-payment numbers
-                matched_prices.append(value)
-    return matched_prices[-1] if matched_prices else None
+# ===================================================================== step 4-5: clean + dedupe
+
+THIS_YEAR = datetime.now().year
 
 
-def parse_title(lines: list[str]) -> tuple[int | None, str | None]:
-    for line in lines:
-        match = re.search(r"^(\d{4})\s+BMW\s+320d.*?\b(E90|F30|F34|G20)\b", line, re.IGNORECASE)
-        if match:
-            return int(match.group(1)), match.group(2).upper()
-    return None, None
+def valid_listing(r):
+    if not all([r["brand"], r["model"], r["chassis_code"], r["year"], r["price_thb"]]):
+        return "incomplete"
+    if not (1990 <= r["year"] <= THIS_YEAR + 1):
+        return "bad_year"
+    if not (MIN_PRICE <= r["price_thb"] <= 30_000_000):
+        return "bad_price"
+    if r["mileage_km_low"] is not None and r["mileage_km_low"] > 1_000_000:
+        return "bad_mileage"
+    return None
 
 
-def transform():
-    with open(INPUT_FILE, "r", encoding="utf-8") as f:
-        raw_data = json.load(f)
+def listing_key(r):
+    # Scraped cards have a stable site id. Spreadsheet rows don't, so hash their facts.
+    if r["source_listing_id"]:
+        return f"{r['source']}:{r['source_listing_id']}"
+    facts = "|".join(str(r[k]) for k in ("brand", "model", "chassis_code", "year",
+                                          "mileage_km_low", "price_thb", "province", "listing_date"))
+    return f"{r['source']}:{hashlib.sha1(facts.encode()).hexdigest()[:16]}"
 
-    seen_urls = set()
-    grouped_cars: dict[str, list[dict]] = {}
-    skipped = {"duplicate": 0, "blacklisted": 0, "incomplete": 0}
 
-    for item in raw_data.get("listings", []):
-        # 1. Deduplicate by base URL (removes ?auc=true duplicates & showcase repeats)
-        clean_url = item.get("url", "").split("?")[0]
-        if clean_url in seen_urls:
-            skipped["duplicate"] += 1
+def dedupe(rows, key, rejects):
+    seen, out = set(), []
+    for r in rows:
+        k = key(r)
+        if k in seen:
+            rejects["duplicate"] += 1
             continue
-        seen_urls.add(clean_url)
+        seen.add(k)
+        out.append(r)
+    return out
 
-        lines = item.get("raw_lines", [])
-        full_blob = " ".join(lines)
 
-        # 2. Filter out blacklisted keywords
-        if any(bad_word in full_blob for bad_word in BLACKLIST_KEYWORDS):
-            skipped["blacklisted"] += 1
-            continue
+# ===================================================================== step 6: aggregate
 
-        # 3. Extract structured fields
-        year, chassis = parse_title(lines)
-        price = parse_price(lines)
-        mileage = parse_mileage(lines)
-
-        if not (year and chassis and price and mileage):
-            skipped["incomplete"] += 1
-            continue
-
-        grouped_cars.setdefault(chassis, []).append({
-            "year": year,
-            "price": price,
-            "mileage": mileage,
-            "url": clean_url,
-        })
-
-    # 4. Aggregate medians & averages per chassis code
-    aggregated_rows = []
-    synced_timestamp = datetime.now(timezone.utc).isoformat()
-
-    for chassis, cars in sorted(grouped_cars.items()):
-        prices = [c["price"] for c in cars]
-        mileages = [c["mileage"] for c in cars]
-        meta = CHASSIS_META[chassis]
-
-        aggregated_rows.append({
-            "brand": "BMW",
-            "series": "3 Series",
-            "chassis_code": chassis,
-            "variant_name": meta["variant_name"],
-            "engine_type": "DIESEL",
-            "engine_code": meta["engine_code"],
-            "year_start": meta["year_start"],
-            "year_end": meta["year_end"],
-            "new_car_price": meta["new_car_price"],
-            "avg_used_price": int(statistics.median(prices)),  # Median resists price outliers
-            "min_used_price": min(prices),
-            "max_used_price": max(prices),
-            "avg_mileage": int(statistics.mean(mileages)),
+def listing_stats(listings):
+    groups = {}
+    for r in listings:
+        groups.setdefault((r["brand"], r["model"], r["chassis_code"], r["year"]), []).append(r)
+    out = []
+    for (brand, model, chassis, year), cars in sorted(groups.items()):
+        prices = [c["price_thb"] for c in cars]
+        kms = [(c["mileage_km_low"] + c["mileage_km_high"]) / 2 for c in cars if c["mileage_km_low"] is not None]
+        out.append({
+            "brand": brand, "model": model, "chassis_code": chassis, "model_year": year,
+            "median_price_thb": int(statistics.median(prices)),
+            "min_price_thb": min(prices), "max_price_thb": max(prices),
+            "avg_mileage_km": int(statistics.mean(kms)) if kms else None,
             "sample_size": len(cars),
-            "last_synced_at": synced_timestamp,
+            "sources": sorted({c["source"] for c in cars}),
         })
+    return out
 
-    os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(aggregated_rows, f, ensure_ascii=False, indent=2)
 
-    print(f"Skipped -> Duplicates: {skipped['duplicate']}, Blacklisted: {skipped['blacklisted']}, Incomplete: {skipped['incomplete']}")
-    print(f"Saved {len(aggregated_rows)} cleaned chassis groups to {OUTPUT_FILE}:\n")
-    for row in aggregated_rows:
-        print(
-            f"  {row['chassis_code']} ({row['variant_name']}): "
-            f"Median ฿{row['avg_used_price']:,} | "
-            f"Range ฿{row['min_used_price']:,}-{row['max_used_price']:,} | "
-            f"Avg Mileage {row['avg_mileage']:,} km (n={row['sample_size']})"
-        )
+def parts_stats(parts):
+    groups = {}
+    for r in parts:
+        groups.setdefault((r["engine_code"], r["part_name"], r["part_grade"]), []).append(r["total_thb"])
+    return [
+        {"engine_code": e, "part_name": p, "part_grade": g,
+         "median_total_thb": int(statistics.median(t)), "min_total_thb": min(t), "max_total_thb": max(t),
+         "quotes": len(t)}
+        for (e, p, g), t in sorted(groups.items())
+    ]
+
+
+# ===================================================================== driver
+
+def run(env_path, output_dir, update_tracking=False):
+    s3, db = connect(env_path)
+    listings, parts = [], []
+    rejects = Counter()
+    file_report = []
+
+    try:
+        work = files_to_transform(db)
+        print(f"{len(work)} landed file(s) to transform")
+
+        for f in work:
+            parser = pick_parser(f["path"])
+            if parser is None:
+                file_report.append((f["path"], "skipped", "no parser for this path"))
+                continue
+            try:
+                result, file_rejects = parser(download(s3, f["path"]), f["path"])
+            except Exception as exc:  # one bad file must not stop the run
+                file_report.append((f["path"], "failed", repr(exc)))
+                if update_tracking:
+                    mark(db, f["path"], "failed", repr(exc)[:500])
+                continue
+
+            for r in result.get("listings", []):
+                r["lake_path"] = f["path"]
+                if reason := valid_listing(r):
+                    rejects[reason] += 1
+                else:
+                    listings.append(r)
+            for r in result.get("parts", []):
+                r["lake_path"] = f["path"]
+                parts.append(r)
+
+            rejects.update(file_rejects)
+            n = len(result.get("listings", [])) + len(result.get("parts", []))
+            file_report.append((f["path"], "ok", f"{n} rows"))
+            if update_tracking:
+                mark(db, f["path"], "transformed")
+    finally:
+        db.close()
+
+    listings = dedupe(listings, listing_key, rejects)
+    parts = dedupe(parts, lambda r: (r["part_name"], r["engine_code"], r["part_grade"],
+                                     r["part_price_thb"], r["labour_thb"]), rejects)
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    outputs = {
+        "used_car_listings.json": listings,
+        "used_car_price_stats.json": listing_stats(listings),
+        "parts_prices.json": parts,
+        "parts_price_stats.json": parts_stats(parts),
+    }
+    for name, rows in outputs.items():
+        (out / name).write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print("\nPer file:")
+    for path, status, note in file_report:
+        print(f"  [{status:7}] {path}  ({note})")
+    print(f"\nRejected rows: {dict(rejects) or 'none'}")
+    for name, rows in outputs.items():
+        print(f"Wrote {len(rows):4} rows -> {out / name}")
 
 
 if __name__ == "__main__":
-    transform()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--env", dest="env_path", default=str(DEFAULT_ENV), help="path to the .env (default: etl/.env)")
+    ap.add_argument("--out", dest="output_dir", default=str(DEFAULT_OUT), help="output folder (default: etl/data/clean)")
+    ap.add_argument("--update-tracking", action="store_true",
+                    help="set raw_file_tracking.status to transformed/failed (off by default)")
+    a = ap.parse_args()
+    run(a.env_path, a.output_dir, a.update_tracking)
